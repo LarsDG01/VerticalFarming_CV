@@ -1,0 +1,41 @@
+### TO DO ###
+- Shelfs:
+    - Create a class for the shelf objects that contain
+        - Build function
+            - Builds shelf with stories, poles and lights
+            - Inputs: size, nrStories, Positions, heights
+        - Move function: move whole shelf at once
+        - Access each storie:
+            - ease of Access for plant
+        - Texture function for shelf
+        - Positions for plant holes
+            - use cylinders/ circles for visualizing
+            - Spaceable/dimensional based on shelf and/or plant size
+
+- Plant:
+    1. Decide on plant/fruit
+        - Chili, bell pepper, tomato
+        - research plant structure and growth cycle
+    2. Plant structure:
+        - Stalk: main structure, with offsprings in nodes
+            - Nodes: Positions on the stem with offsprings such as:
+                - side-shoots/buds, flowers, fruit, leaves
+            - internodes: Stem parts inbetween nodes
+            - Terminal bud: End of the stem
+        - Flowers:
+        - Side-shoots/buds:
+        - Fruit:
+        - Leaves:
+    3. Create a plant:
+        - Ways to create the plant:
+            - Stemvise: Create the stem, and work out from there
+                1. Create a stem
+                2. Add Nodes to stem
+                    - Create spacing constraints 3d
+                    - Create nr off nodes probabilities
+                3. Nodes -> off shoot, leaf, fruit, 
+                    - probabilities for stem -> offspring type
+                4. If off shoot, go back to 2
+                    - probabilities for off shoot -> offspring type
+        - Stem:
+
