@@ -4,59 +4,95 @@
 
 """
 
-## 1.Libs ---------------------------------------------------------#
+# 1.Libs ---------------------------------------------------------#
 import sys
 import os
 # Fixing script finding due to blender PY module issues
 script_dir = os.path.dirname(os.path.abspath(__file__))
 if script_dir not in sys.path:
     sys.path.append(script_dir)
-import blendVSC_test as shelf
-from scene_reset import full_reset
-from camera import Camera
 import bpy # pyright: ignore[reportMissingModuleSource]
+from mathutils import Vector # pyright: ignore[reportMissingModuleSource]
 import numpy as np
-from plant import StemLevel, SpacingConstraints, remove_collection, PlantStemGenerator
+import random
+import time 
+from pepper import PepperParams, PepperGenerator, remove_collection
+from camera import Camera, circle_points
+from blendVSC_test import Shelf, createAreaLight, createCollection
+from scene_reset import full_reset
+from bbox import export_bboxes
 
-## 2. Shelf -----------------------------------------------------#
+
+#-----------------------------------------------------#
 full_reset()
-OFFSHOOT = "OFFSHOOT"
-LEAF = "LEAF"
-FRUIT = "FRUIT"
-NONE = "NONE"
-OFFSPRING_TYPES = (OFFSHOOT, LEAF, FRUIT, NONE)
+camera = Camera(name= "Camera")
+stereoCam = camera.create_stereo_cam(baseline= 0.2)
+camera.set_active()
+PP = PepperParams()
 
+pts = []
 
-main_stem = StemLevel(
-    length=(2.5, 3.5), base_radius=0.05, segments=30, wander=4.0, tropism=0.08,
-    node_count={6: 1, 7: 2, 8: 2, 9: 1},
-    spacing=SpacingConstraints(start_margin=0.2, end_margin=0.08, min_gap=0.15),
-    # main stem -> offspring
-    offspring={OFFSHOOT: 0.45, LEAF: 0.45, FRUIT: 0.0, NONE: 0.10},
-    leaf_size=(0.25, 0.4),
-)
-offshoot = StemLevel(
-    length=(0.9, 1.5), length_falloff=0.6, base_radius=0.025, radius_ratio=0.6,
-    segments=16, wander=9.0, tropism=0.05,
-    node_count={3: 1, 4: 2, 5: 1},
-    spacing=SpacingConstraints(start_margin=0.2, min_gap=0.08, elevation_range=(30.0, 60.0)),
-    # off shoot -> offspring
-    offspring={OFFSHOOT: 0.25, LEAF: 0.5, FRUIT: 0.2, NONE: 0.05},
-    leaf_size=(0.18, 0.3), fruit_size=(0.04, 0.07),
-)
-twig = StemLevel(
-    length=(0.3, 0.6), length_falloff=0.4, base_radius=0.012, radius_ratio=0.7,
-    segments=8, wander=12.0, tropism=-0.02,
-    node_count={2: 1, 3: 2},
-    spacing=SpacingConstraints(start_margin=0.25, min_gap=0.05, elevation_range=(25.0, 55.0),
-                                clearance_probe=0.15, min_probe_distance_3d=0.08),
-    # off shoot of off shoot -> offspring (no further branching)
-    offspring={OFFSHOOT: 0.0, LEAF: 0.6, FRUIT: 0.35, NONE: 0.05},
-    leaf_size=(0.12, 0.2), fruit_size=(0.03, 0.05),
-)
+NR_OCCASIONS = 2
 
-remove_collection("Plant")
-gen = PlantStemGenerator(levels=[main_stem, offshoot, twig], max_depth=2, seed=1)
-gen.generate()
-gen.build("Plant")
-print(gen.summary())
+# Shelf with a pepper on every spot
+shelf = Shelf(name= "Shelf", nrStories= 3, shelfSpace= 0.8, shelfScale= (1, 0.5, 0.05))
+spots = shelf.createSpots(6)
+
+def placePeppers(spots, seed= None):
+    """Replace all peppers with a fresh random set, one on every spot."""
+    remove_collection("Peppers")
+    pepperCol = createCollection("Peppers")
+    gen = PepperGenerator(seed= seed)
+    for s, storySpots in enumerate(spots):
+        for i, pos in enumerate(storySpots):
+            pepper = gen.create_random(f"Pepper_{s}_{i}", collection= pepperCol)
+            # Origin is the pepper's centre -> lift by its lowest point so it rests on the shelf
+            bottom = min(v[2] for v in pepper.bound_box)
+            pepper.location = (pos[0], pos[1], pos[2] - bottom)
+    print(f"Placed {sum(len(s) for s in spots)} peppers, seed {gen.seed}")
+    return gen.seed
+
+# Camera circles the shelf one story at a time, bottom to top
+bpy.context.view_layer.update()
+storyTops = [story.matrix_world.translation + Vector((0, 0, story.scale[2] / 2))
+             for story in shelf.stories]
+camera.orbit_levels(
+    targets= storyTops,
+    radius= 1.2,
+    height= 0.25,               # slightly above the peppers, looking down at them
+    frames_per_lap= 10,
+    transition_frames= 1,
+)
+print(f"Animation: frames {bpy.context.scene.frame_start}-{bpy.context.scene.frame_end}")
+
+# Same shelf and camera path each occasion, new peppers each time
+for n in range(NR_OCCASIONS):
+    seed = placePeppers(spots)
+    camera.render_SVframes(out_dir= f"//boxes_test{n}/")
+    peppers = [o for o in bpy.data.collections["Peppers"].objects if o.parent is None]  # not the stems
+    export_bboxes(camera, peppers, out_dir= f"//boxes{n}/", class_names= ("pepper",))
+    print(f"Rendered occasion {n} (pepper seed {seed})")
+
+#light = createAreaLight(name= "ligh", pos= (0,0,1), power=300)
+"""
+for i in range(5):
+    gen = PepperGenerator(seed= random.random())
+    pepper = gen.create_random("Pepper")
+    pepper.scale = (5,5,5)
+    pepper.location = (0,0,0)
+    print("Pepper Generated")
+    if len(pts)<1:
+        pts = circle_points(pepper, n_pts= 20, radius=2)
+        camera.animate_path(
+        pts= pts,
+        target= pepper,
+        lim_rot= [-0.2, 0.2],
+        lim_trans= [-0.1,0.1],
+        t_axis=[1,1,1],
+        r_axis=[1,1,1],
+        start=1
+    )
+    camera.render_SVframes(out_dir= f"//render{i}/")
+    print(f"renderd scene {i}")
+    full_reset(keep_camera=True, keep_lights=True)
+"""

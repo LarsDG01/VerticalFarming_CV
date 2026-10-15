@@ -1,0 +1,573 @@
+"""
+Randomized bell peppers for Blender (bpy).
+
+Approach
+--------
+1. Parameters   PepperParams describes one pepper (size, lobes, shape, stem,
+                colour). A preset gives (min, max) ranges, or weights for
+                choices like lobe count and colour, and PepperGenerator.sample()
+                draws a random pepper.
+2. Body         A superellipsoid (round <-> boxy) in spherical coordinates,
+                tapered towards the bottom. Around it a lobe function
+                |cos(n*theta/2)|^k makes the creases between the n lobes. Each
+                lobe gets its own size and width.
+3. Ends         The top dips into a cavity for the stem. At the bottom the
+                lobes reach down as "feet" around a small dimple.
+4. Irregularity Oval cross-section, a sideways lean, lobes spiralling slightly,
+                and noise bumps.
+5. Stem         A ridged, curved tube that flares into a star-shaped calyx
+                lying on the shoulders. It is a separate child object, so it
+                gets its own mask and label.
+6. Material     A glossy skin coloured by ripeness (green / yellow / orange /
+                red), with optional unripe green patches, darker creases, a
+                blossom scar, optional blemishes and micro-bumps.
+                Cycles/EEVEE only (Workbench shows flat colour).
+
+The fruit's origin is at its centre, stem pointing +Z (the way peppers hang on
+the plant). obj["stem_tip"] holds the end of the stem in local coordinates,
+for attaching the pepper to a branch. obj["pepper"] holds the sampled
+parameters, for labels or to rebuild the same pepper.
+
+Run from Blender's Text Editor (Alt+P) or:  blender --python random_pepper.py
+Tested with Blender 5.2; uses only APIs available since 3.4.
+"""
+
+import colorsys
+import math
+import random
+from dataclasses import asdict, dataclass, fields
+
+import bpy
+from mathutils import Vector, noise
+
+
+# --------------------------------------------------------------------------
+# Parameters
+# --------------------------------------------------------------------------
+
+@dataclass
+class PepperParams:
+    # Body (metres)
+    height: float = 0.09
+    width: float = 0.085
+    lobes: int = 4
+    lobe_depth: float = 0.12        # crease depth, fraction of radius
+    lobe_sharpness: float = 0.5     # <1: broad lobes and narrow creases
+    lobe_variation: float = 0.12    # per-lobe size and width randomness
+    lobe_twist: float = 0.0         # lobes spiral top -> bottom, radians
+    squareness: float = 3.0         # 2 = round, 3-4 = blocky
+    taper: float = 0.15             # bottom radius = (1 - taper) * top radius
+    top_dip: float = 0.12           # stem cavity depth, fraction of height
+    top_dip_width: float = 0.35     # cavity width, fraction of radius
+    bottom_dimple: float = 0.06     # blossom-end dimple, fraction of height
+    foot_depth: float = 0.08        # lobes reaching down, fraction of height
+    ovality: float = 0.04           # elliptical cross-section
+    lean: float = 0.04              # bottom shifted sideways, fraction of width
+    bumpiness: float = 0.012        # surface noise, fraction of radius
+
+    # Stem and calyx
+    stem_length: float = 0.03
+    stem_radius: float = 0.004
+    stem_tilt: float = 0.15         # radians from vertical at the base
+    stem_bend: float = 0.6          # extra bend towards the tip, radians
+    calyx_radius: float = 0.03
+    sepals: int = 6
+    sepal_depth: float = 0.3
+
+    # Appearance
+    color: str = "red"              # green / yellow / orange / red
+    hue: float = 0.0
+    saturation: float = 0.95
+    value: float = 0.6
+    green_patches: float = 0.0      # 0 fully ripe -> 1 large unripe green areas
+    crease_darkening: float = 0.25
+    blemish: float = 0.0            # 0 none -> 1 many brown spots
+    roughness: float = 0.18
+    coat: float = 0.4               # clear-coat gloss
+    bump_strength: float = 0.08
+
+    # Resolution
+    segments: int = 96
+    rings: int = 56
+
+    seed: int = 0
+    
+    
+
+
+# HSV ranges (display space) per fruit colour
+COLOR_HSV = {
+    "green":  dict(hue=(0.25, 0.30), saturation=(0.75, 0.9), value=(0.22, 0.35)),
+    "yellow": dict(hue=(0.125, 0.145), saturation=(0.9, 1.0), value=(0.8, 0.92)),
+    "orange": dict(hue=(0.055, 0.08), saturation=(0.92, 1.0), value=(0.8, 0.92)),
+    "red":    dict(hue=(-0.01, 0.012), saturation=(0.9, 1.0), value=(0.5, 0.68)),
+}
+
+# Presets: (min, max) is sampled uniformly, {option: weight} is a weighted
+# choice, and a plain value is used as-is. green_patches and blemish ranges
+# start below 0 on purpose: anything <= 0 means "none", so a share of the
+# peppers come out clean.
+PEPPER_TYPES = {
+    "bell": dict(
+        height=(0.08, 0.11), width=(0.075, 0.10), lobes={3: 1, 4: 3},
+        lobe_depth=(0.08, 0.18), lobe_sharpness=(0.35, 0.6), lobe_variation=(0.05, 0.18),
+        lobe_twist=(-0.3, 0.3), squareness=(2.6, 3.6), taper=(0.05, 0.25),
+        top_dip=(0.08, 0.15), top_dip_width=(0.3, 0.42), bottom_dimple=(0.04, 0.1),
+        foot_depth=(0.04, 0.12), ovality=(0.0, 0.08), lean=(0.0, 0.08),
+        bumpiness=(0.005, 0.02),
+        stem_length=(0.02, 0.04), stem_radius=(0.0035, 0.005), stem_tilt=(0.0, 0.3),
+        stem_bend=(0.2, 1.2), calyx_radius=(0.010, 0.016), sepals=(5, 7),
+        color={"green": 2, "red": 3, "yellow": 2, "orange": 1},
+        green_patches=(-0.4, 0.4), blemish=(-0.1, 0.15), roughness=(0.12, 0.25),
+    ),
+    "elongated": dict(
+        height=(0.12, 0.17), width=(0.06, 0.08), lobes={3: 2, 4: 1},
+        lobe_depth=(0.06, 0.14), lobe_sharpness=(0.4, 0.7), lobe_variation=(0.05, 0.15),
+        lobe_twist=(-0.4, 0.4), squareness=(2.3, 3.0), taper=(0.25, 0.45),
+        top_dip=(0.05, 0.1), top_dip_width=(0.3, 0.4), bottom_dimple=(0.02, 0.06),
+        foot_depth=(0.02, 0.07), ovality=(0.0, 0.1), lean=(0.02, 0.12),
+        bumpiness=(0.008, 0.025),
+        stem_length=(0.025, 0.045), stem_radius=(0.003, 0.0045), stem_tilt=(0.0, 0.3),
+        stem_bend=(0.3, 1.3), calyx_radius=(0.009, 0.013), sepals=(5, 7),
+        color={"green": 2, "red": 3, "yellow": 1, "orange": 1},
+        green_patches=(-0.4, 0.4), blemish=(-0.1, 0.15), roughness=(0.12, 0.25),
+    ),
+    "mini": dict(
+        height=(0.045, 0.07), width=(0.03, 0.045), lobes={2: 1, 3: 3},
+        lobe_depth=(0.05, 0.12), lobe_sharpness=(0.45, 0.8), lobe_variation=(0.05, 0.2),
+        lobe_twist=(-0.4, 0.4), squareness=(2.2, 2.8), taper=(0.3, 0.6),
+        top_dip=(0.05, 0.1), top_dip_width=(0.3, 0.45), bottom_dimple=(0.0, 0.04),
+        foot_depth=(0.0, 0.05), ovality=(0.0, 0.12), lean=(0.02, 0.15),
+        bumpiness=(0.008, 0.02),
+        stem_length=(0.015, 0.03), stem_radius=(0.002, 0.003), stem_tilt=(0.0, 0.35),
+        stem_bend=(0.3, 1.4), calyx_radius=(0.006, 0.009), sepals=(5, 6),
+        color={"green": 1, "red": 3, "yellow": 2, "orange": 2},
+        green_patches=(-0.4, 0.3), blemish=(-0.1, 0.1), roughness=(0.12, 0.22),
+    ),
+}
+
+
+# --------------------------------------------------------------------------
+# Generator
+# --------------------------------------------------------------------------
+
+class PepperGenerator:
+    """Samples random PepperParams and builds pepper objects."""
+
+    def __init__(self, preset="bell", seed=None, overrides=None):
+        if isinstance(preset, str):
+            preset = PEPPER_TYPES[preset]
+        self.ranges = {**preset, **(overrides or {})}
+        self.seed = seed if seed is not None else random.randrange(2 ** 31)
+        self.rng = random.Random(self.seed)
+
+    def _draw(self, f, v):
+        if isinstance(v, dict):
+            options, weights = zip(*v.items())
+            return self.rng.choices(options, weights=weights)[0]
+        if isinstance(v, tuple):
+            lo, hi = v
+            return self.rng.randint(int(lo), int(hi)) if f.type is int else self.rng.uniform(lo, hi)
+        return v
+
+    def sample(self, **overrides):
+        """Draw one random PepperParams. Keyword overrides beat the preset."""
+        ranges = {**self.ranges, **overrides}
+        by_name = {f.name: f for f in fields(PepperParams)}
+        kw = {}
+        for name, f in by_name.items():
+            if name in ranges and name not in ("seed", "hue", "saturation", "value"):
+                kw[name] = self._draw(f, ranges[name])
+        # colour: explicit hue/saturation/value win, otherwise from the colour's range
+        color = kw.get("color", PepperParams.color)
+        for name in ("hue", "saturation", "value"):
+            src = ranges[name] if name in ranges else COLOR_HSV[color][name]
+            kw[name] = self._draw(by_name[name], src)
+        kw["seed"] = self.rng.randrange(2 ** 31)
+        return PepperParams(**kw)
+
+    def create_random(self, name="Pepper", collection=None, **overrides):
+        return self.create(self.sample(**overrides), name, collection)
+
+    def create(self, p: PepperParams, name="Pepper", collection=None):
+        """Build the fruit object with its stem as a child. Returns the fruit."""
+        collection = collection or bpy.context.scene.collection
+
+        fruit_mesh = build_body_mesh(p, f"{name}")
+        fruit_mesh.materials.append(build_skin_material(p, f"{name}_skin"))
+        fruit = bpy.data.objects.new(name, fruit_mesh)
+        collection.objects.link(fruit)
+
+        stem_mesh, tip = build_stem_mesh(p, f"{name}_stem")
+        stem_mesh.materials.append(build_stem_material(p, f"{name}_stem"))
+        stem = bpy.data.objects.new(f"{name}_stem", stem_mesh)
+        collection.objects.link(stem)
+        stem.parent = fruit
+
+        fruit["pepper"] = asdict(p)
+        fruit["stem_tip"] = tuple(tip)
+        return fruit
+
+
+# --------------------------------------------------------------------------
+# Geometry
+# --------------------------------------------------------------------------
+
+def _signed_pow(x, e):
+    return math.copysign(abs(x) ** e, x)
+
+
+class _Body:
+    """Shape function shared by the body mesh and the calyx placement."""
+
+    def __init__(self, p: PepperParams):
+        self.p = p
+        rng = random.Random(p.seed)
+        self.R = p.width / 2.0
+        self.H = p.height
+        self.n = max(2, p.lobes)
+        v = p.lobe_variation
+        self.lobe_scale = [1.0 + rng.uniform(-v, v) for _ in range(self.n)]
+        self.warp = [(rng.uniform(-1, 1) * v * 0.25, rng.uniform(0, 2 * math.pi)) for _ in range(2)]
+        self.rot = rng.uniform(0, 2 * math.pi)                   # lobe orientation
+        self.lean_dir = rng.uniform(0, 2 * math.pi)
+        self.offset = Vector([rng.uniform(-500, 500) for _ in range(3)])
+
+    def lobe(self, theta, z_norm):
+        """(lobe factor 0..1 with 1 on a lobe, radial scale) at an angle."""
+        p, n = self.p, self.n
+        th = theta + self.rot + p.lobe_twist * (1.0 - z_norm) * 0.5
+        for k, (amp, ph) in enumerate(self.warp, start=1):
+            th += amp * math.sin(k * th + ph)
+        f = abs(math.cos(n * th / 2.0)) ** p.lobe_sharpness
+        u = (th * n / (2 * math.pi)) % n                        # lobe centres at integers
+        k0 = int(math.floor(u))
+        w = (1.0 - math.cos(math.pi * (u - k0))) * 0.5
+        scale = self.lobe_scale[k0 % n] * (1 - w) + self.lobe_scale[(k0 + 1) % n] * w
+        return f, scale * (1.0 - p.lobe_depth * (1.0 - f))
+
+    def point(self, theta, phi):
+        """Surface point for angle around (theta) and from the top (phi 0..pi)."""
+        p, R, H = self.p, self.R, self.H
+        e = 2.0 / max(p.squareness, 1.01)
+        s, c = math.sin(phi), math.cos(phi)
+        z_norm = _signed_pow(c, e)                       # 1 top .. -1 bottom
+        rad = R * abs(s) ** e * (1.0 - p.taper * (1.0 - z_norm) * 0.5)
+
+        f, rfac = self.lobe(theta, z_norm)
+        r = rad * rfac
+        d = r / R
+        z = 0.5 * H * z_norm
+
+        if z_norm > 0:   # stem cavity
+            z -= p.top_dip * H * math.exp(-(d / p.top_dip_width) ** 2) * z_norm ** 0.5
+        else:            # blossom end: dimple and lobes reaching down
+            wb = (-z_norm) ** 2
+            z += p.bottom_dimple * H * math.exp(-(d / 0.35) ** 2) * wb
+            z -= p.foot_depth * H * (f - 0.5) * 2.0 * wb
+
+        x = r * math.cos(theta) * (1.0 + p.ovality)
+        y = r * math.sin(theta) * (1.0 - p.ovality)
+
+        lean = p.lean * p.width * ((1.0 - z_norm) * 0.5) ** 2
+        x += lean * math.cos(self.lean_dir)
+        y += lean * math.sin(self.lean_dir)
+
+        pos = Vector((x, y, z))
+        if p.bumpiness:
+            n = noise.noise(pos * (4.0 / R) + self.offset)
+            radial = Vector((x, y, z * 0.5))
+            if radial.length > 1e-9:
+                pos += radial.normalized() * n * p.bumpiness * R
+        return pos, 1.0 - f, z_norm, d
+
+    def top_z(self):
+        return 0.5 * self.H - self.p.top_dip * self.H
+
+    def surface_z_near_top(self, rho):
+        """Approximate height of the top surface at distance rho from the axis."""
+        p, R, H = self.p, self.R, self.H
+        e = p.squareness / 2.0
+        q = min(rho / R, 0.999)
+        s = q ** e
+        c = math.sqrt(max(0.0, 1.0 - s * s))
+        z_norm = c ** (2.0 / p.squareness)
+        return 0.5 * H * z_norm - p.top_dip * H * math.exp(-(q / p.top_dip_width) ** 2)
+
+
+def build_body_mesh(p: PepperParams, name="Pepper"):
+    body = _Body(p)
+    M, N = max(p.segments, 8 * p.lobes), max(p.rings, 12)
+
+    verts, crease, height, blossom = [], [], [], []
+
+    def add(pos, cr, zn, d):
+        verts.append(tuple(pos))
+        crease.append(cr)
+        height.append((zn + 1.0) * 0.5)
+        blossom.append(math.exp(-(d / 0.07) ** 2) if zn < 0 else 0.0)
+        return len(verts) - 1
+
+    top = add(Vector((0.0, 0.0, body.top_z())), 0.0, 1.0, 0.0)
+    rings = []
+    for j in range(1, N):
+        phi = math.pi * j / N
+        ring = []
+        for k in range(M):
+            ring.append(add(*body.point(2 * math.pi * k / M, phi)))
+        rings.append(ring)
+    bz = -0.5 * p.height + p.bottom_dimple * p.height
+    bottom = add(Vector((0.0, 0.0, bz)), 0.0, -1.0, 0.0)
+
+    faces = []
+    for k in range(M):
+        k1 = (k + 1) % M
+        faces.append((top, rings[0][k], rings[0][k1]))
+        faces.append((rings[-1][k], bottom, rings[-1][k1]))
+        for r0, r1 in zip(rings, rings[1:]):
+            faces.append((r0[k], r1[k], r1[k1], r0[k1]))
+
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    for attr_name, values in (("crease", crease), ("height", height), ("blossom", blossom)):
+        a = me.attributes.new(attr_name, 'FLOAT', 'POINT')
+        a.data.foreach_set("value", values)
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    return me
+
+
+def build_stem_mesh(p: PepperParams, name="Pepper_stem", rings=24, sides=14):
+    """Curved, ridged stem that flares into a star-shaped calyx."""
+    body = _Body(p)
+    rng = random.Random(p.seed + 1)
+    az = rng.uniform(0, 2 * math.pi)                 # direction the stem bends
+    phase = rng.uniform(0, 2 * math.pi)
+    bend_dir = Vector((math.cos(az), math.sin(az), 0.0))
+    binormal = Vector((-math.sin(az), math.cos(az), 0.0))
+
+    # centre line
+    start = Vector((0.0, 0.0, body.top_z() - 0.15 * p.stem_radius))
+    us = [(i / rings) ** 1.7 for i in range(rings + 1)]          # denser at the base
+    path, dirs = [start], []
+    for i, u in enumerate(us):
+        a = p.stem_tilt + p.stem_bend * u ** 1.5
+        d = Vector((0, 0, 1)) * math.cos(a) + bend_dir * math.sin(a)
+        dirs.append(d)
+        if i:
+            path.append(path[-1] + d * (u - us[i - 1]) * p.stem_length)
+
+    verts, ring_ids = [], []
+    for u, c, d in zip(us, path, dirs):
+        normal = binormal.cross(d)
+        flare = math.exp(-u / 0.1)
+        ids = []
+        for k in range(sides):
+            th = 2 * math.pi * k / sides
+            r = p.stem_radius * (1.0 - 0.2 * u) * (1.0 + 0.06 * math.cos(5 * th))   # ridges
+            r += (p.calyx_radius - p.stem_radius) * flare * \
+                 (1.0 + p.sepal_depth * math.cos(p.sepals * th + phase))
+            v = c + (normal * math.cos(th) + binormal * math.sin(th)) * r
+            rho = math.hypot(v.x, v.y)
+            if flare > 0.05 and rho > p.stem_radius:   # calyx rests on the shoulders
+                v.z = max(v.z, body.surface_z_near_top(rho) + 0.0006)
+            verts.append(tuple(v))
+            ids.append(len(verts) - 1)
+        ring_ids.append(ids)
+    tip = path[-1]
+    verts.append(tuple(tip))
+    cap = len(verts) - 1
+
+    faces = []
+    for r0, r1 in zip(ring_ids, ring_ids[1:]):
+        for k in range(sides):
+            k1 = (k + 1) % sides
+            faces.append((r0[k], r0[k1], r1[k1], r1[k]))
+    for k in range(sides):
+        faces.append((cap, ring_ids[-1][k], ring_ids[-1][(k + 1) % sides]))
+
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(verts, [], faces)
+    me.update()
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    return me, tip
+
+
+# --------------------------------------------------------------------------
+# Materials
+# --------------------------------------------------------------------------
+
+def _rgb(h, s, v):
+    r, g, b = colorsys.hsv_to_rgb(h % 1.0, min(max(s, 0.0), 1.0), min(max(v, 0.0), 1.0))
+    return (r ** 2.2, g ** 2.2, b ** 2.2, 1.0)   # display -> linear
+
+
+def _socket(sockets, name, kind):
+    return next(s for s in sockets if s.name == name and s.type == kind)
+
+
+class _Nodes:
+    """Tiny helper for building shader node trees from code."""
+
+    def __init__(self, mat):
+        if mat.node_tree is None:             # Blender < 5
+            mat.use_nodes = True
+        self.nt = mat.node_tree
+        self.nt.nodes.clear()
+        self.x = 0
+
+    def new(self, kind, **props):
+        n = self.nt.nodes.new(kind)
+        self.x += 1
+        n.location = (self.x * 180, 0)
+        for k, v in props.items():
+            setattr(n, k, v)
+        return n
+
+    def connect(self, value, socket):
+        if isinstance(value, bpy.types.NodeSocket):
+            self.nt.links.new(value, socket)
+        else:
+            socket.default_value = value
+
+    def op(self, operation, a, b=None, clamp=False):
+        n = self.new('ShaderNodeMath', operation=operation, use_clamp=clamp)
+        self.connect(a, n.inputs[0])
+        if b is not None:
+            self.connect(b, n.inputs[1])
+        return n.outputs[0]
+
+    def mix(self, fac, a, b):
+        n = self.new('ShaderNodeMix', data_type='RGBA')
+        self.connect(fac, _socket(n.inputs, "Factor", 'VALUE'))
+        self.connect(a, _socket(n.inputs, "A", 'RGBA'))
+        self.connect(b, _socket(n.inputs, "B", 'RGBA'))
+        return _socket(n.outputs, "Result", 'RGBA')
+
+    def attr(self, name):
+        return self.new('ShaderNodeAttribute', attribute_name=name).outputs["Fac"]
+
+    def noise(self, scale, w, detail=4.0):
+        n = self.new('ShaderNodeTexNoise', noise_dimensions='4D')
+        n.inputs["Scale"].default_value = scale
+        n.inputs["Detail"].default_value = detail
+        n.inputs["W"].default_value = w
+        return n.outputs["Fac"]
+
+    def principled(self, color, roughness, coat=0.0, normal=None):
+        b = self.new('ShaderNodeBsdfPrincipled')
+        self.connect(color, b.inputs["Base Color"])
+        b.inputs["Roughness"].default_value = roughness
+        for coat_name in ("Coat Weight", "Clearcoat"):     # 4.x+ / 3.x
+            if coat_name in b.inputs:
+                b.inputs[coat_name].default_value = coat
+                break
+        if normal is not None:
+            self.connect(normal, b.inputs["Normal"])
+        out = self.new('ShaderNodeOutputMaterial')
+        self.nt.links.new(b.outputs["BSDF"], out.inputs["Surface"])
+        return b
+
+
+def build_skin_material(p: PepperParams, name="Pepper_skin"):
+    mat = bpy.data.materials.new(name)
+    nb = _Nodes(mat)
+    w = (p.seed % 10000) * 0.37
+
+    base = _rgb(p.hue, p.saturation, p.value)
+    alt = _rgb(p.hue + 0.012, p.saturation, p.value * 0.88)
+    dark = _rgb(p.hue + 0.01, min(1.0, p.saturation * 1.05), p.value * 0.55)
+    unripe = _rgb(0.27, 0.8, 0.28)
+    scar = _rgb(0.17, 0.5, 0.12)
+    spot = _rgb(0.08, 0.7, 0.12)
+
+    mottle = nb.noise(5.0, w)
+    col = nb.mix(mottle, base, alt)
+
+    # unripe green patches (ripening peppers)
+    if p.green_patches > 0 and p.color != "green":
+        patch_noise = nb.noise(2.5, w + 3.1, detail=3.0)
+        threshold = 0.68 - 0.35 * p.green_patches
+        mask = nb.op('MULTIPLY', nb.op('SUBTRACT', patch_noise, threshold), 7.0, clamp=True)
+        col = nb.mix(mask, col, unripe)
+
+    # darker creases, a little more towards the top
+    cr = nb.op('MULTIPLY', nb.attr("crease"), p.crease_darkening * 1.4, clamp=True)
+    col = nb.mix(cr, col, dark)
+
+    # blossom-end scar
+    col = nb.mix(nb.attr("blossom"), col, scar)
+
+    # brown blemishes
+    if p.blemish > 0:
+        vor = nb.new('ShaderNodeTexVoronoi', voronoi_dimensions='4D')
+        vor.inputs["Scale"].default_value = 9.0
+        vor.inputs["W"].default_value = w + 7.7
+        spots = nb.op('MULTIPLY', nb.op('SUBTRACT', 0.06 + 0.1 * p.blemish, vor.outputs["Distance"]),
+                      60.0, clamp=True)
+        keep = nb.op('MULTIPLY', nb.op('SUBTRACT', nb.noise(3.0, w + 11.3), 0.62 - 0.2 * p.blemish),
+                     10.0, clamp=True)
+        col = nb.mix(nb.op('MULTIPLY', spots, keep), col, spot)
+
+    bump = nb.new('ShaderNodeBump')
+    bump.inputs["Strength"].default_value = p.bump_strength
+    nb.connect(nb.noise(60.0, w + 1.7, detail=2.0), bump.inputs["Height"])
+
+    nb.principled(col, p.roughness, p.coat, bump.outputs["Normal"])
+    mat.diffuse_color = base
+    return mat
+
+
+def build_stem_material(p: PepperParams, name="Pepper_stem"):
+    mat = bpy.data.materials.new(name)
+    nb = _Nodes(mat)
+    rng = random.Random(p.seed + 2)
+    h = rng.uniform(0.25, 0.3)
+    base = _rgb(h, rng.uniform(0.6, 0.8), rng.uniform(0.22, 0.32))
+    alt = _rgb(h - 0.03, 0.55, 0.3)
+    col = nb.mix(nb.noise(8.0, (p.seed % 10000) * 0.21), base, alt)
+    nb.principled(col, rng.uniform(0.4, 0.6))
+    mat.diffuse_color = base
+    return mat
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def remove_collection(name):
+    """Delete a collection and the meshes/materials of its objects (for re-runs)."""
+    coll = bpy.data.collections.get(name)
+    if coll is None:
+        return
+    for obj in list(coll.objects):
+        me = obj.data
+        bpy.data.objects.remove(obj, do_unlink=True)
+        if isinstance(me, bpy.types.Mesh) and me.users == 0:
+            mats = [m for m in me.materials if m]
+            bpy.data.meshes.remove(me)
+            for m in mats:
+                if m.users == 0:
+                    bpy.data.materials.remove(m)
+    bpy.data.collections.remove(coll)
+
+
+# --------------------------------------------------------------------------
+# Example: a row of random peppers per preset
+# --------------------------------------------------------------------------
+
+
+remove_collection("Peppers")
+coll = bpy.data.collections.new("Peppers")
+bpy.context.scene.collection.children.link(coll)
+
+index = 1
+for row, preset in enumerate(PEPPER_TYPES):
+    gen = PepperGenerator(preset, seed=row)
+    for i in range(5):
+        fruit = gen.create_random(f"{preset}_{i}", coll)
+        fruit.location = (i * 0.16 - 0.32, row * 0.2, fruit["pepper"]["height"] / 2)
+        fruit.pass_index = index                  # fruit mask id
+        fruit.children[0].pass_index = 1000 + index   # stem mask id
+        index += 1
+    print(preset, "seed", gen.seed)

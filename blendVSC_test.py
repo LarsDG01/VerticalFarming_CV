@@ -1,8 +1,19 @@
-import bpy # pyright: ignore[reportMissingModuleSource]
+# Libs ---------------------------------------------------------#
+
+# pyright: reportMissingModuleSource=false
+import bpy  # type: ignore[import-not-found]
 #from scene_reset import full_reset
 import numpy as np
-from scene_reset import full_reset
+from mathutils import Vector  # type: ignore[import-not-found]
+import sys
+import os
+# Fixing script finding due to blender PY module issues
+script_dir = os.path.dirname(os.path.abspath(__file__))
+if script_dir not in sys.path:
+    sys.path.append(script_dir)
 pi = np.pi
+
+#--------------------------------------------------------------#
 
 def createCollection(name):
     for col in bpy.context.scene.collection.children:
@@ -20,12 +31,12 @@ def linkObj(obj, collection):
         coll.objects.unlink(obj)
     collection.objects.link(obj)
 
-def unLink(obj, collection = None):
+def unLink(obj, collection):
     for objI in collection.objects:
         if objI.name == obj.name:
             collection.objects.unlink(obj)
 
-def createShelfCompartment(pos,scale,name,collection = None):
+def createShelfCompartment(pos, scale, name, collection = None):
     bpy.ops.mesh.primitive_cube_add(size = 1, location = pos)
     shelf = bpy.context.active_object
     shelf.name = name
@@ -192,6 +203,8 @@ def applyColorMaterial(obj, name, color=(0.5, 0.5, 0.5, 1.0), roughness=0.5):
     mat = bpy.data.materials.new(name=name)
     mat.use_nodes = True
     bsdf = mat.node_tree.nodes.get("Principled BSDF")
+    if bsdf is None:
+        bsdf = mat.node_tree.nodes.new(type="ShaderNodeBsdfPrincipled")
     bsdf.inputs["Base Color"].default_value = color
     bsdf.inputs["Roughness"].default_value = roughness
  
@@ -199,65 +212,118 @@ def applyColorMaterial(obj, name, color=(0.5, 0.5, 0.5, 1.0), roughness=0.5):
     obj.data.materials.append(mat)
     return mat
 
-def createShelf(shelfName = "Shelf", shelfSpace = 0.8, nrStories = 3, shelfScale= (1,1,0.1),
-                position= (0,0,0.0), lightScale= None, lightPower= 50, shelfColor = (1,1,1,1)
-                ):
-   
-    Shelf = createCollection(shelfName)
-    if lightScale == None:
-        lightScale = shelfScale[:2]
-        
-    for i in range(nrStories):
-        shelfPos = (position[0], position[1], position[2] + (i+1)*shelfSpace)
-        storie = createShelfCompartment(
-            pos= shelfPos,
-            scale= shelfScale,
-            name = f"shelf_{i}",
-            collection= Shelf
-        )
-        applyColorMaterial(storie, "blue", color= shelfColor, roughness= 0.5)
-        
-        lightPos = (storie.location[0], 
-                    storie.location[1],
-                    storie.location[2] - storie.scale[2]/2 + shelfSpace
-                    )
-        
-        light = createAreaLight(
-            name= f"light_{i}",
-            pos= lightPos,
-            size= shelfScale[:2],
-            power= lightPower,
-            collection= Shelf,        
-        )
-        
+class Shelf:
+    """A multi-story shelf with an area light above each story and four
+    corner poles. All parts live in their own collection and are parented
+    to the first story (self.root), so moving the root moves the whole shelf.
+    """
+    def __init__(self, name = "Shelf", shelfSpace = 0.8, nrStories = 3, shelfScale = (1,1,0.1),
+                 position = (0,0,0), lightScale = None, lightPower = 50,
+                 shelfColor = (1,1,1,1), poleColor = (0.7,0,0.7,1), poleRadius = 0.05):
+        self.name = name
+        self.shelfSpace = shelfSpace
+        self.nrStories = nrStories
+        self.shelfScale = shelfScale
+        self.position = position
+        self.lightScale = lightScale if lightScale is not None else shelfScale[:2]
+        self.lightPower = lightPower
+        self.shelfColor = shelfColor
+        self.poleColor = poleColor
+        self.poleRadius = poleRadius
 
-    poleHeight = (Shelf.objects[f"shelf_{nrStories-1}"].location[2] + shelfScale[2])/2
-    for p in range(4):
-        x = (shelfScale[0] / 2) * round(np.sin(p * pi / 2) + np.cos(p*pi / 2))
-        y = (shelfScale[1] / 2) * round(np.sin(-p * pi / 2) + np.cos(-p*pi / 2))
-        polePos = (x,y, 0)
-        pole = createPole(
-            name = f"pole_{p}",
-            pos= polePos,
-            scale= (0.05, 0.05, poleHeight), 
-            collection= Shelf
-        )
-        applyColorMaterial(pole, name= "something", color=(0.7, 0, 0.7, 0))
+        self.collection = createCollection(name)
+        self.stories = []
+        self.lights = []
+        self.poles = []
+        self.spots = []
 
-        
-    parent = parentCollectionToFirst(Shelf) # Makes it possible to move around the whole shelf
-    return Shelf, parent
+        self._createStories()
+        self._createPoles()
+        self.root = parentCollectionToFirst(self.collection) # Makes it possible to move around the whole shelf
+
+    def _createStories(self):
+        for i in range(self.nrStories):
+            shelfPos = (self.position[0],
+                        self.position[1],
+                        self.position[2] + (i+1)*self.shelfSpace)
+            story = createShelfCompartment(
+                pos= shelfPos,
+                scale= self.shelfScale,
+                name= f"{self.name}_story_{i}",
+                collection= self.collection
+            )
+            applyColorMaterial(story, f"{self.name}_story_mat", color= self.shelfColor, roughness= 0.5)
+            self.stories.append(story)
+
+            lightPos = (story.location[0],
+                        story.location[1],
+                        story.location[2] - story.scale[2]/2 + self.shelfSpace)
+            light = createAreaLight(
+                name= f"{self.name}_light_{i}",
+                pos= lightPos,
+                size= self.lightScale,
+                power= self.lightPower,
+                collection= self.collection,
+            )
+            self.lights.append(light)
+
+    def _createPoles(self):
+        # Half the cylinder depth (createPole uses the default depth of 2)
+        poleHeight = (self.stories[-1].location[2] - self.position[2] + self.shelfScale[2]) / 2
+        for p in range(4):
+            x = (self.shelfScale[0] / 2) * round(np.sin(p * pi / 2) + np.cos(p*pi / 2))
+            y = (self.shelfScale[1] / 2) * round(np.sin(-p * pi / 2) + np.cos(-p*pi / 2))
+            polePos = (self.position[0] + x, self.position[1] + y, self.position[2])
+            pole = createPole(
+                name= f"{self.name}_pole_{p}",
+                pos= polePos,
+                scale= (self.poleRadius, self.poleRadius, poleHeight),
+                collection= self.collection
+            )
+            applyColorMaterial(pole, f"{self.name}_pole_mat", color= self.poleColor)
+            self.poles.append(pole)
+
+    @property
+    def location(self):
+        return self.root.location
+
+    def moveTo(self, pos):
+        self.root.location = pos
+        return self
+
+    def relativeMove(self, delta):
+        self.root.location = tuple(l + d for l, d in zip(self.root.location, delta))
+        return self
+
+    def createSpots(self, nrSpots):
+        """Evenly spaced world points on the top surface of each story,
+        for placing plants/fruits on. Spots are laid out in a grid that
+        follows the shelf's aspect ratio; a partly filled last row is centered.
+
+        Returns (and saves in self.spots) a list per story of (x, y, z) tuples.
+        Call again after moving the shelf -- the points are world positions.
+        """
+        sx, sy = self.shelfScale[0], self.shelfScale[1]
+        # Pick the grid that balances square-ish cells against empty cells
+        def gridScore(cols):
+            rows = int(np.ceil(nrSpots / cols))
+            return abs(np.log((sx/cols) / (sy/rows))) + (rows*cols - nrSpots) / nrSpots
+        cols = min(range(1, nrSpots + 1), key=gridScore)
+        rows = int(np.ceil(nrSpots / cols))
+
+        # Local cube coords (cube spans -0.5..0.5), cell centers in each row
+        local = []
+        for r in range(rows):
+            nrInRow = min(cols, nrSpots - r*cols)
+            v = (r + 0.5) / rows - 0.5
+            for c in range(nrInRow):
+                u = (c + 0.5 + (cols - nrInRow)/2) / cols - 0.5
+                local.append(Vector((u, v, 0.5)))  # z = 0.5 -> top surface
+
+        bpy.context.view_layer.update()  # make sure matrix_world is current after moves
+        self.spots = [[tuple(story.matrix_world @ p) for p in local] for story in self.stories]
+        return self.spots
                
-
-full_reset(keep_camera= True)      
-
-shelf_1, parentShelf = createShelf(
-    shelfSpace= 1.0,
-    nrStories= 3,
-    shelfScale= (1, 2, 0.2),
-    position= (0, 0, 0),
-    shelfColor= (0,0,0.8, 1)
-)
 
 
 
