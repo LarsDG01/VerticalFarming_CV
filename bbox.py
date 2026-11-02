@@ -44,11 +44,11 @@ def _world_verts(obj, include_children=True):
     return np.vstack(pts) if pts else np.zeros((0, 3))
 
 
-def visible_fraction(obj, cam_obj, verts, scene=None, max_samples=150):
+def visible_fraction(obj, cam_obj, verts, scene=None, max_samples=150, depsgraph=None):
     """Fraction of sampled in-frame vertices that the camera can see
     (ray from the camera hits obj or one of its children first)."""
     scene = scene or bpy.context.scene
-    depsgraph = bpy.context.evaluated_depsgraph_get()
+    depsgraph = depsgraph or bpy.context.evaluated_depsgraph_get()
     own = {obj.name} | {c.name for c in obj.children_recursive}
     origin = cam_obj.matrix_world.translation
 
@@ -79,13 +79,16 @@ def bbox_2d(obj, cam_obj, scene=None, include_children=True, check_visibility=Tr
     verts = _world_verts(obj, include_children)
     if len(verts) == 0:
         return None
+    # obj's own vertices come first; visibility is judged on those only, so a
+    # pepper hidden behind a leaf doesn't count as seen because its stem is
+    own = np.arange(len(verts)) < (len(obj.data.vertices) if obj.type == 'MESH' else len(verts))
 
     # normalised camera coords: x, y in 0-1 (bottom-left origin), z = depth
     ndc = np.array([tuple(world_to_camera_view(scene, cam_obj, Vector(v))) for v in verts])
     front = ndc[:, 2] > 0
     if not front.any():
         return None
-    ndc, verts = ndc[front], verts[front]
+    ndc, verts, own = ndc[front], verts[front], own[front]
 
     x0, x1 = ndc[:, 0].min(), ndc[:, 0].max()
     y0, y1 = 1 - ndc[:, 1].max(), 1 - ndc[:, 1].min()   # flip to top-left origin
@@ -95,8 +98,10 @@ def bbox_2d(obj, cam_obj, scene=None, include_children=True, check_visibility=Tr
         return None
 
     inside = (ndc[:, 0] >= 0) & (ndc[:, 0] <= 1) & (ndc[:, 1] >= 0) & (ndc[:, 1] <= 1)
-    visibility = (visible_fraction(obj, cam_obj, verts[inside], scene)
-                  if check_visibility and inside.any() else float(inside.any()))
+    sample = inside & own
+    if not sample.any():            # only children (e.g. the pepper stem) in the image
+        return None
+    visibility = visible_fraction(obj, cam_obj, verts[sample], scene) if check_visibility else 1.0
 
     return {
         "bbox": [cx0 * W, cy0 * H, cx1 * W, cy1 * H],
@@ -105,22 +110,263 @@ def bbox_2d(obj, cam_obj, scene=None, include_children=True, check_visibility=Tr
     }
 
 
+# ---------------------------------------------------------------------------
+# Fast versions: the same boxes as bbox_2d, but all vertices are projected in one
+# numpy step instead of one world_to_camera_view call each, and the world-space
+# vertices are computed once per object for all frames (only the camera moves).
+# ---------------------------------------------------------------------------
+
+def project_points(verts, cam_obj, scene=None):
+    """world_to_camera_view for an (N, 3) array at once: x, y in 0-1 (bottom-left
+    origin) and depth z, as an (N, 3) array."""
+    scene = scene or bpy.context.scene
+    M = np.array(cam_obj.matrix_world.normalized().inverted())
+    co = verts @ M[:3, :3].T + M[:3, 3]                 # camera space, looking down -Z
+    z = -co[:, 2]
+    f0, f1, f2 = (np.array(v) for v in cam_obj.data.view_frame(scene=scene)[:3])
+    if cam_obj.data.type == 'ORTHO':
+        k = np.ones_like(z)
+    else:
+        with np.errstate(divide="ignore", invalid="ignore"):
+            k = -z / f0[2]                              # frame corners scaled to each point's depth
+    with np.errstate(divide="ignore", invalid="ignore"):
+        x = (co[:, 0] - f2[0] * k) / ((f1[0] - f2[0]) * k)
+        y = (co[:, 1] - f1[1] * k) / ((f0[1] - f1[1]) * k)
+    out = np.column_stack([x, y, z])
+    out[z == 0] = (0.5, 0.5, 0.0)                       # like world_to_camera_view
+    return out
+
+
+def vertex_cache(objects, include_children=True):
+    """{name: (world vertices, own-vertex mask)} for bbox_2d_fast, built once while the
+    objects don't move."""
+    cache = {}
+    for obj in objects:
+        verts = _world_verts(obj, include_children)
+        n_own = len(obj.data.vertices) if obj.type == 'MESH' else len(verts)
+        cache[obj.name] = (verts, np.arange(len(verts)) < n_own)
+    return cache
+
+
+def bbox_2d_fast(obj, cam_obj, scene=None, cached=None, check_visibility=True, depsgraph=None,
+                 min_in_frame=0.0, min_size=0.0):
+    """bbox_2d with vectorised projection; cached = vertex_cache(...)[obj.name].
+    Boxes that fail min_in_frame or min_size return None before the (slow) visibility
+    ray casts, as frame_boxes would drop them anyway."""
+    scene = scene or bpy.context.scene
+    W, H = render_size(scene)
+    verts, own = cached or vertex_cache([obj])[obj.name]
+    if len(verts) == 0:
+        return None
+
+    ndc = project_points(verts, cam_obj, scene)
+    front = ndc[:, 2] > 0
+    if not front.any():
+        return None
+    ndc, verts, own = ndc[front], verts[front], own[front]
+
+    x0, x1 = ndc[:, 0].min(), ndc[:, 0].max()
+    y0, y1 = 1 - ndc[:, 1].max(), 1 - ndc[:, 1].min()   # flip to top-left origin
+    full_area = (x1 - x0) * (y1 - y0)
+    cx0, cy0, cx1, cy1 = max(x0, 0), max(y0, 0), min(x1, 1), min(y1, 1)
+    if cx1 <= cx0 or cy1 <= cy0:
+        return None
+    in_frame = float((cx1 - cx0) * (cy1 - cy0) / full_area) if full_area > 0 else 0.0
+    if in_frame < min_in_frame or (cx1 - cx0) * W < min_size or (cy1 - cy0) * H < min_size:
+        return None
+
+    inside = (ndc[:, 0] >= 0) & (ndc[:, 0] <= 1) & (ndc[:, 1] >= 0) & (ndc[:, 1] <= 1)
+    sample = inside & own
+    if not sample.any():            # only children (e.g. the pepper stem) in the image
+        return None
+    visibility = (visible_fraction(obj, cam_obj, verts[sample], scene, depsgraph=depsgraph)
+                  if check_visibility else 1.0)
+
+    return {
+        "bbox": [float(cx0 * W), float(cy0 * H), float(cx1 * W), float(cy1 * H)],
+        "in_frame": in_frame,
+        "visibility": visibility,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Mask labels: one extra flat Workbench render per frame in which every labelled
+# object has its own colour (saved as float EXR, so the colours come back exactly).
+# Visibility is then a pixel lookup instead of ray casts: an in-frame vertex of the
+# object counts as seen if its pixel (or a neighbour) shows the object, the same
+# meaning as visible_fraction. The box can also be the extent of the visible pixels.
+# ---------------------------------------------------------------------------
+
+_ID_LEVELS = 32                 # per colour channel: ids 1 .. 32 ** 3 - 1, 0 = nothing labelled
+
+
+def _id_color(i):
+    return tuple(((i // _ID_LEVELS ** c) % _ID_LEVELS + 0.5) / _ID_LEVELS for c in range(3)) + (1.0,)
+
+
+class IdPass:
+    """Switches the scene to a flat object-colour Workbench render while in use:
+
+        with IdPass(objects, filepath) as id_pass:
+            ids = id_pass.render()          # (H, W) int, top row first
+
+    objects[k] gets id k + 1 (its children, e.g. a pepper's own stem, share it);
+    every other object and the background are 0. Settings and object colours are
+    restored on exit."""
+
+    def __init__(self, objects, filepath, scene=None):
+        self.scene = scene or bpy.context.scene
+        self.filepath = bpy.path.abspath(filepath)
+        self.ids = {}
+        for k, obj in enumerate(objects, start=1):
+            for o in [obj] + list(obj.children_recursive):
+                self.ids[o.name] = k
+
+    def __enter__(self):
+        s = self.scene
+        sh, img = s.display.shading, s.render.image_settings
+        settings = [
+            (s.render, "engine", 'BLENDER_WORKBENCH'), (s.render, "film_transparent", True),
+            (s.render, "filepath", self.filepath), (s.display, "render_aa", 'OFF'),
+            (sh, "light", 'FLAT'), (sh, "color_type", 'OBJECT'), (sh, "show_cavity", False),
+            (sh, "show_shadows", False), (sh, "show_object_outline", False),
+            (sh, "show_specular_highlight", False), (sh, "show_xray", False),
+            (s.view_settings, "view_transform", 'Standard'), (s.view_settings, "look", 'None'),
+            (s.view_settings, "exposure", 0.0), (s.view_settings, "gamma", 1.0),
+            (img, "file_format", 'OPEN_EXR'), (img, "color_mode", 'RGBA'), (img, "color_depth", '32'),
+        ]
+        self.saved = [(owner, attr, getattr(owner, attr)) for owner, attr, _ in settings]
+        for owner, attr, value in settings:
+            setattr(owner, attr, value)
+        self.colors = {o.name: tuple(o.color) for o in s.objects}
+        for o in s.objects:
+            o.color = _id_color(self.ids.get(o.name, 0))
+        return self
+
+    def __exit__(self, *exc):
+        for owner, attr, value in self.saved:       # format before colour depth (EXR has no 8 bit)
+            setattr(owner, attr, value)
+        for o in self.scene.objects:
+            if o.name in self.colors:
+                o.color = self.colors[o.name]
+        return False
+
+    def render(self):
+        bpy.ops.render.render(write_still=True)
+        path = self.filepath if self.filepath.endswith(".exr") else self.filepath + ".exr"
+        img = bpy.data.images.load(path, check_existing=False)
+        W, H = img.size
+        px = np.empty(W * H * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        bpy.data.images.remove(img)
+        px = px.reshape(H, W, 4)[::-1]                   # top row first
+        digits = np.clip(np.floor(px[..., :3] * _ID_LEVELS), 0, _ID_LEVELS - 1).astype(np.int64)
+        ids = digits[..., 0] + _ID_LEVELS * digits[..., 1] + _ID_LEVELS ** 2 * digits[..., 2]
+        ids[px[..., 3] < 0.5] = 0
+        return ids
+
+
+def id_extents(ids, n):
+    """Pixel count and visible box (x0, y0, x1, y1, pixel edges) per id 0..n."""
+    H, W = ids.shape
+    flat = ids.ravel()
+    pos = np.flatnonzero(flat)
+    idx = flat[pos]
+    ys, xs = np.divmod(pos, W)
+    count = np.bincount(idx, minlength=n + 1)
+    box = np.empty((n + 1, 4), dtype=np.int64)
+    box[:, :2] = (W, H)
+    box[:, 2:] = -1
+    np.minimum.at(box[:, 0], idx, xs)
+    np.minimum.at(box[:, 1], idx, ys)
+    np.maximum.at(box[:, 2], idx, xs)
+    np.maximum.at(box[:, 3], idx, ys)
+    box[:, 2:] += 1
+    return count, box
+
+
+def bbox_2d_mask(obj, cam_obj, scene, cached, ids, obj_id, extents, box="visible",
+                 min_in_frame=0.0, min_size=0.0):
+    """Like bbox_2d_fast, but visibility from the id render: the share of the object's
+    in-frame vertices whose pixel (3x3 neighbourhood) shows the object.
+    box: "visible" = extent of the object's visible pixels, "full" = the whole
+    projected object clipped to the image (as bbox_2d)."""
+    W, H = render_size(scene)
+    verts, own = cached
+    if len(verts) == 0:
+        return None
+    ndc = project_points(verts, cam_obj, scene)
+    front = ndc[:, 2] > 0
+    if not front.any():
+        return None
+    ndc, own = ndc[front], own[front]
+
+    x0, x1 = ndc[:, 0].min(), ndc[:, 0].max()
+    y0, y1 = 1 - ndc[:, 1].max(), 1 - ndc[:, 1].min()
+    full_area = (x1 - x0) * (y1 - y0)
+    cx0, cy0, cx1, cy1 = max(x0, 0), max(y0, 0), min(x1, 1), min(y1, 1)
+    if cx1 <= cx0 or cy1 <= cy0:
+        return None
+    in_frame = float((cx1 - cx0) * (cy1 - cy0) / full_area) if full_area > 0 else 0.0
+    if in_frame < min_in_frame:
+        return None
+
+    inside = (ndc[:, 0] >= 0) & (ndc[:, 0] <= 1) & (ndc[:, 1] >= 0) & (ndc[:, 1] <= 1)
+    sample = ndc[inside & own]
+    if len(sample) == 0:
+        return None
+    px = np.clip((sample[:, 0] * W).astype(np.int64), 0, W - 1)
+    py = np.clip(((1 - sample[:, 1]) * H).astype(np.int64), 0, H - 1)
+    seen = np.zeros(len(px), dtype=bool)
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            seen |= ids[np.clip(py + dy, 0, H - 1), np.clip(px + dx, 0, W - 1)] == obj_id
+    visibility = float(seen.mean())
+
+    count, boxes = extents
+    if box == "visible":
+        if count[obj_id] == 0:
+            return None
+        bx = [float(v) for v in boxes[obj_id]]
+    else:
+        bx = [float(cx0 * W), float(cy0 * H), float(cx1 * W), float(cy1 * H)]
+    if bx[2] - bx[0] < min_size or bx[3] - bx[1] < min_size:
+        return None
+    return {"bbox": bx, "in_frame": in_frame, "visibility": visibility, "pixels": int(count[obj_id])}
+
+
 def frame_boxes(objects, cam_obj, scene=None, label_fn=None, min_visibility=0.1,
-                min_in_frame=0.3, min_size=4):
+                min_in_frame=0.3, min_size=4, cache=None, ids=None, box="visible"):
     """All boxes for the current frame. Objects that are mostly hidden, mostly out of
-    frame or smaller than min_size pixels are left out."""
+    frame or smaller than min_size pixels are left out. min_visibility is one value
+    or {class id: value}, e.g. {0: 0.25, 1: 0.5} to keep partly hidden fruits but
+    only clearly visible leaves.
+    Method: with ids (IdPass.render() of this frame, ids k + 1 = objects[k]) and cache
+    the mask version bbox_2d_mask (box "visible" or "full"); with only cache the fast
+    ray-cast bbox_2d_fast; without either the original bbox_2d."""
     scene = scene or bpy.context.scene
     label_fn = label_fn or (lambda obj: 0)
+    depsgraph = bpy.context.evaluated_depsgraph_get() if cache is not None and ids is None else None
+    extents = id_extents(ids, len(objects)) if ids is not None else None
     boxes = []
-    for obj in objects:
-        b = bbox_2d(obj, cam_obj, scene)
-        if b is None or b["visibility"] < min_visibility or b["in_frame"] < min_in_frame:
+    for k, obj in enumerate(objects, start=1):
+        cls = label_fn(obj)
+        min_vis = min_visibility.get(cls, 0.0) if isinstance(min_visibility, dict) else min_visibility
+        if ids is not None:
+            b = bbox_2d_mask(obj, cam_obj, scene, cache[obj.name], ids, k, extents, box,
+                             min_in_frame=min_in_frame, min_size=min_size)
+        elif cache is not None:
+            b = bbox_2d_fast(obj, cam_obj, scene, cache[obj.name], depsgraph=depsgraph,
+                             min_in_frame=min_in_frame, min_size=min_size)
+        else:
+            b = bbox_2d(obj, cam_obj, scene)
+        if b is None or b["visibility"] < min_vis or b["in_frame"] < min_in_frame:
             continue
         x0, y0, x1, y1 = b["bbox"]
         if x1 - x0 < min_size or y1 - y0 < min_size:
             continue
         b["name"] = obj.name
-        b["class_id"] = label_fn(obj)
+        b["class_id"] = cls
         boxes.append(b)
     return boxes
 
@@ -136,7 +382,7 @@ def to_yolo(boxes, W, H):
 
 
 def export_bboxes(camera, objects, out_dir, class_names=("pepper",), label_fn=None,
-                  start=None, end=None, **filters):
+                  start=None, end=None, fast=True, method=None, box="visible", **filters):
     """Write labels for every frame from both stereo cameras, matching the image
     layout of Camera.render_SVframes (<out_dir>/left/0001.png -> left/0001.txt).
 
@@ -144,8 +390,17 @@ def export_bboxes(camera, objects, out_dir, class_names=("pepper",), label_fn=No
     objects    : the objects to label (e.g. the peppers, not their stems)
     class_names: names for class ids 0, 1, ... (written to boxes.json and classes.txt)
     label_fn   : obj -> class id, default everything is class 0
+    method     : "mask"  one flat id render per frame (Workbench), visibility by pixel
+                         lookup, fastest; box "visible" = visible pixels, "full" = whole object
+                 "fast"  vectorised projection + visibility ray casts (always "full" boxes)
+                 "old"   the original per-vertex version
+                 None    "fast" if fast else "old" (the earlier fast flag)
+                 mask and fast cache the vertices: the objects must not move between frames
     filters    : min_visibility, min_in_frame, min_size (see frame_boxes)
     """
+    method = method or ("fast" if fast else "old")
+    if method in ("mask", "fast"):
+        filters["cache"] = vertex_cache(objects)
     scene = bpy.context.scene
     start = scene.frame_start if start is None else start
     end = scene.frame_end if end is None else end
@@ -162,16 +417,30 @@ def export_bboxes(camera, objects, out_dir, class_names=("pepper",), label_fn=No
     data = {"image_size": [W, H], "classes": list(class_names),
             "objects": {o.name: dict(o.get("pepper", {})) for o in objects},
             "frames": {}}
-    for frame in range(start, end + 1):
-        scene.frame_set(frame)
-        for side, cam_obj in cams.items():
-            boxes = frame_boxes(objects, cam_obj, scene, label_fn, **filters)
-            with open(os.path.join(out_dir, side, f"{frame:04d}.txt"), "w") as f:
-                f.write(to_yolo(boxes, W, H))
-            data["frames"][f"{side}/{frame:04d}"] = boxes
+    id_pass = IdPass(objects, os.path.join(out_dir, "_ids.exr"), scene) if method == "mask" else None
+    if id_pass:
+        id_pass.__enter__()
+    try:
+        for frame in range(start, end + 1):
+            scene.frame_set(frame)
+            for side, cam_obj in cams.items():
+                if id_pass:
+                    scene.camera = cam_obj
+                    filters.update(ids=id_pass.render(), box=box)
+                boxes = frame_boxes(objects, cam_obj, scene, label_fn, **filters)
+                with open(os.path.join(out_dir, side, f"{frame:04d}.txt"), "w") as f:
+                    f.write(to_yolo(boxes, W, H))
+                data["frames"][f"{side}/{frame:04d}"] = boxes
+    finally:
+        if id_pass:
+            id_pass.__exit__(None, None, None)
+            scene.camera = camera.obj
+            if os.path.exists(id_pass.filepath):
+                os.remove(id_pass.filepath)
 
     with open(os.path.join(out_dir, "boxes.json"), "w") as f:
-        json.dump(data, f, indent=1)
+        # Blender ID property arrays (e.g. pepper ripen_dir) -> plain lists
+        json.dump(data, f, indent=1, default=lambda o: o.to_list() if hasattr(o, "to_list") else str(o))
     with open(os.path.join(out_dir, "classes.txt"), "w") as f:
         f.write("\n".join(class_names))
     return data
