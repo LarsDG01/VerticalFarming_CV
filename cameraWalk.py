@@ -11,12 +11,12 @@ Usage:
   - Headless:   blender my_scene.blend --background --python random_walk_render.py
 """
 
-import bpy
+import bpy # pyright: ignore[reportMissingModuleSource]
 import json
 import math
 import os
 import random
-from mathutils import Vector
+from mathutils import Vector # pyright: ignore[reportMissingModuleSource]
 
 # ----------------------------------------------------------------------------
 # Settings
@@ -155,45 +155,46 @@ def main():
     scene.render.image_settings.file_format = FILE_FORMAT
 
     out_dir = resolve_output_dir() if (RENDER or SAVE_POSES_JSON) else None
-    original_filepath = scene.render.filepath
     cam.animation_data_clear()
     poses = []
 
-    try:
-        for i in range(NUM_FRAMES):
-            frame = i + 1
+    for i in range(NUM_FRAMES):
+        frame = i + 1
 
-            if i > 0:
-                # Random kick blended with previous velocity (momentum)
-                v_az = MOMENTUM * v_az + (1 - MOMENTUM) * random.gauss(0, sd_az) * 2
-                v_el = MOMENTUM * v_el + (1 - MOMENTUM) * random.gauss(0, sd_el) * 2
-                v_r = MOMENTUM * v_r + (1 - MOMENTUM) * random.gauss(0, sd_r) * 2
-                az += v_az
-                el, v_el = bounce(el + v_el, v_el, el_min, el_max)
-                r, v_r = bounce(r + v_r, v_r, r_min, r_max)
+        if i > 0:
+            # Random kick blended with previous velocity (momentum)
+            v_az = MOMENTUM * v_az + (1 - MOMENTUM) * random.gauss(0, sd_az) * 2
+            v_el = MOMENTUM * v_el + (1 - MOMENTUM) * random.gauss(0, sd_el) * 2
+            v_r = MOMENTUM * v_r + (1 - MOMENTUM) * random.gauss(0, sd_r) * 2
+            az += v_az
+            el, v_el = bounce(el + v_el, v_el, el_min, el_max)
+            r, v_r = bounce(r + v_r, v_r, r_min, r_max)
 
-            scene.frame_set(frame)
-            cam.location = spherical_to_cartesian(center, r, az, el)
-            look_at(cam, center)
-            cam.keyframe_insert(data_path="location", frame=frame)
-            cam.keyframe_insert(data_path="rotation_euler", frame=frame)
+        scene.frame_set(frame)
+        cam.location = spherical_to_cartesian(center, r, az, el)
+        look_at(cam, center)
+        cam.keyframe_insert(data_path="location", frame=frame)
+        cam.keyframe_insert(data_path="rotation_euler", frame=frame)
 
-            poses.append({
-                "frame": frame,
-                "location": list(cam.location),
-                "rotation_euler": list(cam.rotation_euler),
-                "matrix_world": [list(row) for row in cam.matrix_world],
-                "azimuth_deg": math.degrees(az) % 360,
-                "elevation_deg": math.degrees(el),
-                "radius": r,
-            })
+        poses.append({
+            "frame": frame,
+            "location": list(cam.location),
+            "rotation_euler": list(cam.rotation_euler),
+            "matrix_world": [list(row) for row in cam.matrix_world],
+            "azimuth_deg": math.degrees(az) % 360,
+            "elevation_deg": math.degrees(el),
+            "radius": r,
+        })
 
-            if RENDER:
-                scene.render.filepath = os.path.join(out_dir, f"{FILE_PREFIX}{frame:04d}")
-                bpy.ops.render.render(write_still=True)
-                print(f"[random walk] rendered frame {frame}/{NUM_FRAMES}")
-    finally:
-        scene.render.filepath = original_filepath
+    if RENDER:
+        # every keyframed pose in one animation render: Blender keeps the scene loaded
+        # between frames instead of setting it up again for every still
+        original_filepath = scene.render.filepath
+        scene.render.filepath = os.path.join(out_dir, f"{FILE_PREFIX}####")   # frame_0001.png, ...
+        try:
+            bpy.ops.render.render(animation=True)
+        finally:
+            scene.render.filepath = original_filepath
 
     if SAVE_POSES_JSON and out_dir:
         with open(os.path.join(out_dir, "camera_poses.json"), "w") as f:

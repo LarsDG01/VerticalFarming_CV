@@ -42,6 +42,14 @@ def mesh_tree(obj, matrix=None):
     return BVHTree.FromPolygons(co.tolist(), tri.tolist()), (co.min(axis=0), co.max(axis=0))
 
 
+def geometry_tree(verts, faces, matrix):
+    """(BVH tree, (min, max) box) like mesh_tree, but from plain vertices and polygons
+    (e.g. leaf.leaf_geometry), so a pose can be tested before the object is built."""
+    M = np.array(matrix)
+    co = np.asarray(verts, dtype=float) @ M[:3, :3].T + M[:3, 3]
+    return BVHTree.FromPolygons(co.tolist(), faces), (co.min(axis=0), co.max(axis=0))
+
+
 def merged_tree(objs):
     """One world-space (tree, box) for several mesh objects, or None if there are none."""
     cos, tris, offset = [], [], 0
@@ -56,6 +64,42 @@ def merged_tree(objs):
         return None
     co, tri = np.vstack(cos), np.vstack(tris)
     return BVHTree.FromPolygons(co.tolist(), tri.tolist()), (co.min(axis=0), co.max(axis=0))
+
+
+class VoxelGrid:
+    """Which owner (1 .. 32766, or ROOM) has a mesh vertex in each voxel of a box of
+    space. Coarser than the BVH trees, but trying the same parts in many poses is
+    then only a numpy lookup per pose (used for the copied plants in main.py).
+
+        grid = VoxelGrid(lo, hi, size=0.01)
+        grid.add(points, owner)             # (N, 3) world points
+        grid.owners(points)                 # owner per point, 0 = free"""
+
+    ROOM = 32767
+
+    def __init__(self, lo, hi, size=0.01):
+        self.lo, self.size = np.asarray(lo, dtype=float), size
+        self.shape = tuple(int(n) for n in np.ceil((np.asarray(hi, dtype=float) - self.lo) / size))
+        self.owner = np.zeros(self.shape, dtype=np.int16)
+        self.flat = self.owner.reshape(-1)          # view, for writes by flat index
+
+    def _flat(self, pts):
+        ijk = np.floor((pts - self.lo) / self.size).astype(np.int64)
+        inside = np.all((ijk >= 0) & (ijk < self.shape), axis=1)
+        return np.ravel_multi_index(ijk.T, self.shape, mode='clip'), inside
+
+    def add(self, pts, owner):
+        flat, inside = self._flat(pts)
+        self.flat[flat[inside]] = owner
+
+    def add_box(self, lo, hi, owner=ROOM):
+        a = np.clip(np.floor((np.asarray(lo) - self.lo) / self.size).astype(int), 0, self.shape)
+        b = np.clip(np.ceil((np.asarray(hi) - self.lo) / self.size).astype(int), 0, self.shape)
+        self.owner[a[0]:b[0], a[1]:b[1], a[2]:b[2]] = owner
+
+    def owners(self, pts):
+        flat, inside = self._flat(pts)
+        return np.where(inside, self.flat[flat], 0)
 
 
 def trees_overlap(a, b):

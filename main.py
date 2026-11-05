@@ -24,13 +24,14 @@ import bpy # pyright: ignore[reportMissingModuleSource]
 from mathutils import Matrix, Quaternion, Vector # pyright: ignore[reportMissingModuleSource]
 import math
 import random
+import numpy as np
 import time
 from camera import Camera
 from blendVSC_test import Shelf, createCollection, applyColorMaterial
 from scene_reset import full_reset
 from bbox import export_bboxes, draw_yolo_folder
 from plant import PlantGenerator, PLANT_TYPES, PART_NAMES, label_fn
-from collision import Obstacles, resolve_fruit_overlaps
+from collision import Obstacles, resolve_fruit_overlaps, VoxelGrid
 from greenhouse import GrowRoomGenerator, rack_layout, rack_levels
 
 
@@ -38,12 +39,18 @@ from greenhouse import GrowRoomGenerator, rack_layout, rack_levels
 SEED = None                 # None = new random images every run
 OUT_DIR = os.path.join(script_dir, "renders", "dataset")
 NR_PLANTS = 3               # vertical farm and greenhouse; the grow room fills a whole section
+FILL_SHELVES = True         # grow room: every other section of all racks and stories gets linked
+                            # copies of the camera's section's plants, shuffled over the holes and
+                            # turned (shared meshes, ~no extra memory)
 MAX_PLANT_HEIGHT = 0.8      # m, incl. leaves (fits under the LEDs of a grow room story)
-LEAF_RESOLUTION = 0.5       # leaf mesh rows and columns, factor (old setting: 1.0, ~4x the faces)
+LEAF_RESOLUTION = 0.6       # leaf mesh rows and columns, factor (old setting: 1.0, ~4x the faces)
+LEAF_MATERIALS = (8, 4)     # shared leaf materials: (age bins, variants per bin); None = one per leaf (slow)
 # shots per scene, 2 scenes -> 20 images
 SHOTS = {"close": 3, "mid": 3, "far": 4}
 RESOLUTION = (1280, 720)
-RENDER_SAMPLES = 16         # EEVEE samples per image (old setting: 64, ~2.6x slower)
+RENDER_SAMPLES = 64         # EEVEE samples per image (64: ~1.6x slower, barely less noise)
+SHADOW_RAYS = 3             # EEVEE soft-shadow rays per sample: 1 (default) speckles shelves and leaves
+SHADOW_STEPS = 12           # steps per shadow ray (default 6)
 STEREO = False             # True also renders a right image per shot
 EXPORT_LABELS = False
 RENDER = False              # False: only build the scene in Blender (no images or labels)
@@ -125,6 +132,9 @@ def renderSettings():
     scene.render.resolution_x, scene.render.resolution_y = RESOLUTION
     scene.render.resolution_percentage = 100
     scene.eevee.taa_render_samples = RENDER_SAMPLES
+    if hasattr(scene.eevee, "shadow_ray_count"):       # EEVEE 4.2+
+        scene.eevee.shadow_ray_count = SHADOW_RAYS
+        scene.eevee.shadow_step_count = SHADOW_STEPS
     bpy.context.scene.render.use_persistent_data = True
     if hasattr(scene.eevee, "use_gtao"):
         scene.eevee.use_gtao = True     # ambient occlusion, darkens the inside of the foliage
@@ -132,26 +142,98 @@ def renderSettings():
  
 # 4.Scenes -------------------------------------------------------#
 # Each builder returns the spots (soil surfaces) the plants stand on, the
-# azimuth range [deg] the camera may look from (-90 = from the front, -Y) and
-# the box (min, max corner) the camera must stay in, or None for anywhere.
+# azimuth range [deg] the camera may look from (-90 = from the front, -Y), the
+# box (min, max corner) the camera must stay in, or None for anywhere, and a
+# fill(plants, collection) step run after the plants are placed (or None), which
+# returns more objects to label.
 
 def buildGrowRoom(collection):
-    """Grow room with one random section of one story filled with plants."""
+    """Grow room with one random section of one story filled with plants, the one the
+    camera works in. With FILL_SHELVES every other section gets copies of it."""
     room = GrowRoomGenerator(seed=rng.randrange(2 ** 31)).create_random("GrowRoom", collection)
     p = room.params
     r, tier, sec = rng.randrange(2), rng.randrange(p.tiers), rng.randrange(p.sections)
-    cx, cy, ly = rack_layout(p)[r]
-    y0 = cy - ly / 2 + sec * ly / p.sections
-    holes = [s for s in room.spots[r][tier] if y0 <= s.y < y0 + ly / p.sections]
-    spots = room.add_net_pots(holes)
-    print(f"  Grow room: rack {r}, story {tier}, section {sec}, {len(spots)} plants")
+
+    def holes(r, tier, sec):
+        _, cy, ly = rack_layout(p)[r]
+        y0 = cy - ly / 2 + sec * ly / p.sections
+        return [s for s in room.spots[r][tier] if y0 <= s.y < y0 + ly / p.sections]
+
+    hero = holes(r, tier, sec)
+    spots = room.add_net_pots(hero)
+    others = [(rr, holes(rr, tt, ss)) for rr in range(len(room.spots)) for tt in range(p.tiers)
+              for ss in range(p.sections) if FILL_SHELVES and (rr, tt, ss) != (r, tier, sec)]
+    if others:
+        room.add_net_pots([s for _, h in others for s in h], "NetPots_copies")
+    print(f"  Grow room: rack {r}, story {tier}, section {sec}, {len(spots)} plants"
+          + (f", copies in {len(others)} more sections" if others else ""))
+
+    def fill(plants, plantCol, tries=8):
+        """The other sections get the same plants, shuffled over the holes and each turned
+        at random. Every section has the same hole grid, so only the neighbours and the
+        rack (uprights, fans) can get in the way: each copy tries a few turns, keeps the one
+        with the fewest collisions in a voxel grid of everything placed so far, and leaves
+        out the leaves and peppers that still collide (the whole plant if a stem would hit
+        the rack)."""
+        bpy.context.view_layer.update()
+        grids = {}
+        for rr, (cx, cy, ly) in enumerate(rack_layout(p)):
+            d = p.rack_depth / 2 + 0.6          # leaves reach out over the slab edge
+            grids[rr] = VoxelGrid((cx - d, cy - ly / 2 - 0.6, 0.0), (cx + d, cy + ly / 2 + 0.6, p.rack_height))
+            for lo, hi in room.blocks:
+                grids[rr].add_box(lo, hi)
+        shapes = [plantPoints(pl, base) for pl, base in zip(plants, hero)]
+        for owner, ((_, pts, _, _), base) in enumerate(zip(shapes, hero), start=1):
+            grids[r].add(pts + np.array(base), owner)
+
+        owner = len(plants)
+        index = 1 + max(o.pass_index for pl in plants
+                        for o in pl.objects() + [c for f in pl.fruits for c in f.children])
+        parts, dropped, skipped = [], 0, 0
+        for k, (rr, section) in enumerate(others, start=1):
+            order = rng.sample(range(len(plants)), len(plants))
+            for j, hole in enumerate(section):
+                i = order[j % len(order)]
+                objs, pts, starts, kind = shapes[i]
+                best = None
+                for _ in range(tries):
+                    a = rng.uniform(0, 2 * math.pi)
+                    c, s_ = math.cos(a), math.sin(a)
+                    world = pts @ np.array(((c, s_, 0.0), (-s_, c, 0.0), (0.0, 0.0, 1.0))) + np.array(hole)
+                    own = grids[rr].owners(world)
+                    hit = np.logical_or.reduceat(own != 0, starts)
+                    rack = np.logical_or.reduceat(own == VoxelGrid.ROOM, starts)
+                    score = (1000 * (rack & (kind == 0)).sum() + 10 * (hit & (kind == 0)).sum()
+                             + 3 * (hit & (kind == 1)).sum() + (hit & (kind == 2)).sum())
+                    if best is None or score < best[0]:
+                        best = (score, a, world, hit, rack)
+                    if score == 0:
+                        break
+                _, a, world, hit, rack = best
+                if (rack & (kind == 0)).any():
+                    skipped += 1
+                    continue
+                drop = hit & (kind > 0)
+                gone = {objs[n].name for n in np.flatnonzero(drop)}
+                drop |= np.array([o.parent is not None and o.parent.name in gone for o in objs])  # pepper stems
+                owner += 1
+                grids[rr].add(world[np.repeat(~drop, np.diff(np.append(starts, len(world))))], owner)
+                T = Matrix.Translation(hole) @ Matrix.Rotation(a, 4, 'Z') @ Matrix.Translation(-hero[i])
+                new, index = copyPlant(plants[i], T, plantCol, f"S{k}_{j}",
+                                       {objs[n].name for n in np.flatnonzero(drop)}, index)
+                parts += new
+                dropped += int((drop & (kind > 0)).sum())
+        print(f"  Copies: {owner - len(plants)} plants, {dropped} colliding leaves / peppers left out, "
+              f"{skipped} holes left empty (stem would hit the rack)")
+        return parts
 
     # camera in the aisle, between this story's slab and the LEDs above it
     levels = rack_levels(p)
     aisle = p.width / 2 - p.wall_gap - p.rack_depth - 0.15
     camBox = (Vector((-aisle, -p.length / 2 + 0.3, levels[tier] + 0.15)),
               Vector((aisle, p.length / 2 - 0.3, levels[tier + 1] - 0.15)))
-    return spots, ((-50, 50) if cx < 0 else (130, 230)), camBox
+    cx = rack_layout(p)[r][0]
+    return spots, ((-50, 50) if cx < 0 else (130, 230)), camBox, (fill if others else None)
 
 def buildVerticalFarm(collection):
     shelf = Shelf(name="Shelf", shelfSpace=1.1, nrStories=2, shelfScale=(1.9, 0.6, 0.04),
@@ -165,7 +247,7 @@ def buildVerticalFarm(collection):
     setWorld((0.6, 0.6, 0.65), rng.uniform(0.1, 0.3))
 
     spots = shelf.createSpots(NR_PLANTS)[0]          # bottom story
-    return [createPot(f"Pot_{i}", s, collection)[1] for i, s in enumerate(spots)], (-140, -40), None
+    return [createPot(f"Pot_{i}", s, collection)[1] for i, s in enumerate(spots)], (-140, -40), None, None
 
 def buildGreenhouse(collection):
     createFloor("Ground", 30, 0.0, noiseMaterial("Ground_mat", (0.08, 0.05, 0.03, 1), (0.2, 0.14, 0.09, 1), scale=40))
@@ -179,7 +261,7 @@ def buildGreenhouse(collection):
     gap = 0.6
     spots = [((i - (NR_PLANTS - 1) / 2) * gap + rng.uniform(-0.05, 0.05), rng.uniform(-0.08, 0.08), 0.0)
              for i in range(NR_PLANTS)]
-    return [createPot(f"Pot_{i}", s, collection)[1] for i, s in enumerate(spots)], (-180, 180), None
+    return [createPot(f"Pot_{i}", s, collection)[1] for i, s in enumerate(spots)], (-180, 180), None, None
 
 SCENES = [buildGrowRoom, buildGreenhouse]
 
@@ -196,7 +278,8 @@ def placePlants(spots, collection, passIndex=1, room=()):
         # the final place is known before growing, so the plant can avoid its surroundings
         placement = Matrix.Translation(spot) @ Matrix.Rotation(rng.uniform(0, 2 * math.pi), 4, 'Z')
         plant = gen.create_random(f"Plant_{i}", collection, placement=placement, obstacles=obstacles,
-                                  max_height=MAX_PLANT_HEIGHT, leaf_resolution=LEAF_RESOLUTION)
+                                  max_height=MAX_PLANT_HEIGHT, leaf_resolution=LEAF_RESOLUTION,
+                                  leaf_materials=LEAF_MATERIALS)
         if obstacles is not None:
             obstacles.add_plant(plant)
         passIndex = gen.next_index
@@ -204,6 +287,60 @@ def placePlants(spots, collection, passIndex=1, room=()):
         print(f"  Plant_{i}: {preset}, {len(plant.leaves)} leaves, {len(plant.fruits)} fruits, seed {gen.seed}")
     bpy.context.view_layer.update()
     return plants
+
+def placeRandomPlants(room, n, collection, holes=None, passIndex=1):
+    """n random plants in n different random plant holes of a grow room (default: any
+    hole of any rack and story), each in a net pot, grown around the room and each
+    other like placePlants. Every plant is unique, so memory grows with n (~0.3 GB per
+    plant at LEAF_RESOLUTION 0.6). Returns the plants."""
+    holes = room.all_spots() if holes is None else holes
+    if n > len(holes):
+        raise ValueError(f"{n} plants, but the room has only {len(holes)} plant holes")
+    spots = room.add_net_pots(rng.sample(holes, n), "NetPots_random")
+    bpy.context.view_layer.update()
+    return placePlants(spots, collection, passIndex, room=[o for o in room.objects if o.type == 'MESH'])
+
+def plantPoints(plant, base):
+    """All of a plant's objects with their vertices relative to base (world space minus
+    base), for VoxelGrid tests: (objects, points (N, 3), index of each object's first
+    point, kind per object: 0 stem / pepper stem, 1 pepper, 2 leaf)."""
+    stems = [s.obj for s in plant.stems]
+    calyx = [c for f in plant.fruits for c in f.children]
+    objs = stems + plant.fruits + plant.leaves + calyx
+    kind = np.array([0] * len(stems) + [1] * len(plant.fruits) + [2] * len(plant.leaves) + [0] * len(calyx))
+    pts, starts, n = [], [], 0
+    for o in objs:
+        co = np.empty(len(o.data.vertices) * 3)
+        o.data.vertices.foreach_get("co", co)
+        M = np.array(o.matrix_world)
+        pts.append(co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3] - np.array(base))
+        starts.append(n)
+        n += len(pts[-1])
+    return objs, np.vstack(pts), np.array(starts), kind
+
+def copyPlant(plant, T, collection, prefix, drop=(), passIndex=1):
+    """Linked copy of a plant (every object shares its mesh with the original, so it
+    costs almost no memory but still gets its own labels), moved by the world transform
+    T, without the objects named in drop. Returns (copied leaves and peppers, next pass index)."""
+    objs = ([s.obj for s in plant.stems] + plant.leaves + plant.fruits
+            + [c for f in plant.fruits for c in f.children])
+    copies = {}
+    for o in objs:
+        if o.name not in drop:
+            c = copies[o.name] = o.copy()
+            c.name = f"{prefix}_{o.name}"
+            collection.objects.link(c)
+    for o in objs:                      # copies keep their local transforms and parent inverse
+        c = copies.get(o.name)
+        if c is None:
+            continue
+        if o.parent is None:
+            c.matrix_basis = T @ o.matrix_world
+        else:
+            c.parent = copies[o.parent.name]
+        c.pass_index = passIndex
+        passIndex += 1
+    return [copies[o.name] for o in plant.leaves + plant.fruits if o.name in copies], passIndex
 
 
 # 6.Camera shots -------------------------------------------------#
@@ -263,13 +400,13 @@ def keyShots(camera, plants, azRange, camBox=None):
 
 # 7.Main ---------------------------------------------------------#
 t0 = time.time()
-for s in SCENE_IDS:
+for k, s in enumerate(SCENE_IDS):     # k: output folder, so a scene can be listed twice
     buildScene = SCENES[s]
     full_reset()
     renderSettings()
     print(f"Scene {s}: {buildScene.__name__}")
     plantCol = createCollection("Plants")
-    spots, azRange, camBox = buildScene(createCollection("Scene"))
+    spots, azRange, camBox, fill = buildScene(createCollection("Scene"))
     bpy.context.view_layer.update()
     room = [o for o in bpy.context.scene.objects if o.type == 'MESH']     # no plants yet
     plants = placePlants(spots, plantCol, room=room)
@@ -279,6 +416,11 @@ for s in SCENE_IDS:
         print(f"  Overlaps: removed {stats['fruits']} peppers {stats['by']}, "
               f"{stats['leaves']} leaves for peppers, {stats['leaves_cut']} leaves cut by stems/room "
               f"({time.time() - t:.1f} s)")
+    copies = []                         # copied leaves and peppers, labelled too
+    if fill is not None:
+        t = time.time()
+        copies = fill(plants, plantCol)
+        print(f"  Copies: {len(copies)} leaves and peppers in the other sections ({time.time() - t:.1f} s)")
 
     camera = Camera(name="Camera").set_settings(lens=rng.choice([28, 35]), clip=(0.01, 100))
     if STEREO:
@@ -289,10 +431,10 @@ for s in SCENE_IDS:
         print(f"Scene {s} built, camera shots keyed on frames 1-{len(kinds)} (not rendered)")
         continue
 
-    outDir = os.path.join(OUT_DIR, f"scene_{s}")
+    outDir = os.path.join(OUT_DIR, f"scene_{k}")
     camera.render_SVframes(out_dir=outDir)
     if EXPORT_LABELS:
-        parts = [o for p in plants for o in p.leaves + p.fruits]
+        parts = [o for p in plants for o in p.leaves + p.fruits] + copies
         export_bboxes(camera, parts, outDir, class_names=PART_NAMES, label_fn=label_fn,
                       fast=FAST_LABELS, method=LABEL_METHOD, box=BOX_MODE, **LABEL_FILTERS)
         if DRAW_BOXES:

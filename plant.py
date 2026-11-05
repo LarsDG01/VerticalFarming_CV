@@ -8,7 +8,8 @@ Stem-wise approach (see ToDo.txt), built on stem.py, leaf.py and pepper.py:
     3. Each node becomes an offshoot, a leaf, a fruit or nothing, drawn from
        PlantParams.offspring for the stem's depth:
            single node  one of OFFSHOOT / LEAF / FRUIT / NONE; an offshoot
-                        usually keeps its leaf too (leaf_with_offshoot)
+                        usually keeps its leaf too (leaf_with_offshoot), and
+                        is more likely low on a stem (offshoot_low_bias)
            split node   the fork always grows on; a fruit may hang in it
                         (fork_fruit), like the one flower per fork of Capsicum
            tip node     terminal bud, a small cluster of young leaves
@@ -17,7 +18,8 @@ Stem-wise approach (see ToDo.txt), built on stem.py, leaf.py and pepper.py:
 Leaves and fruits are placed after all stems have grown, fruits first, at
 nodes picked with a bias towards the bottom of the plant (fruit_low_bias): each
 fruit tries a few poses and keeps the first one that clears the stems, the
-other fruits and the ground. Leaves then avoid the fruits. Leaves are older
+other fruits and the ground. Side shoots fruit more often than the main stem
+and their fruits may hang closer together (offshoot_fruit_spacing). Leaves then avoid the fruits. Leaves are older
 (bigger, darker, more damaged) low on the plant and young at the top.
 
 Every part is parented to the stem it grows from, and all stems to the main
@@ -42,9 +44,9 @@ from mathutils import Matrix, Quaternion, Vector # pyright: ignore[reportMissing
 from mathutils.kdtree import KDTree # pyright: ignore[reportMissingModuleSource]
 
 from stem import STEM_TYPES, Bounds, Stem, StemGenerator, build_stem_material
-from leaf import LeafGenerator
-from pepper import PepperGenerator, remove_collection
-from collision import mesh_tree, trees_overlap
+from leaf import LeafGenerator, leaf_geometry
+from pepper import PepperGenerator, pepper_geometry, remove_collection
+from collision import geometry_tree, mesh_tree, trees_overlap
 
 OFFSHOOT = "OFFSHOOT"
 LEAF = "LEAF"
@@ -78,10 +80,11 @@ class PlantParams:
 
     # Step 3: offspring type -> weight, per stem depth (the last is reused deeper)
     offspring: tuple = (
-        {OFFSHOOT: 0.35, LEAF: 0.45, FRUIT: 0.12, NONE: 0.08},   # main stem
-        {OFFSHOOT: 0.2, LEAF: 0.55, FRUIT: 0.15, NONE: 0.1},     # offshoots
-        {LEAF: 0.7, FRUIT: 0.15, NONE: 0.15},                    # offshoots of offshoots
+        {OFFSHOOT: 0.45, LEAF: 0.35, FRUIT: 0.12, NONE: 0.08},   # main stem
+        {OFFSHOOT: 0.2, LEAF: 0.45, FRUIT: 0.25, NONE: 0.1},     # offshoots
+        {LEAF: 0.6, FRUIT: 0.25, NONE: 0.15},                    # offshoots of offshoots
     )
+    offshoot_low_bias: float = 1.5      # OFFSHOOT weight x (1 + this) at a stem's base, x 1 at its top
     leaf_with_offshoot: float = 0.7     # chance an offshoot node keeps its leaf
     fork_fruit: float = 0.5             # chance of a fruit hanging in a fork
     tip_leaves: tuple = (2, 5)          # young leaves around each terminal bud
@@ -92,6 +95,8 @@ class PlantParams:
     leaf_scale: float = 1.35            # size factor on the species' leaf and petiole length
     leaf_resolution: float = 1.0        # factor on the species' leaf mesh rows and columns
                                         # (0.5 = about a quarter of the faces)
+    leaf_materials: tuple = (8, 4)      # shared leaf materials: (age bins, variants per bin),
+                                        # None = one material per leaf (slow, see leaf.shared_leaf_material)
     leaf_angle: tuple = (0.9, 1.4)      # angle from the stem [rad]
     leaf_max_rise: tuple = (0.25, 0.6)  # max angle above the horizontal, drawn per leaf [rad]
     leaf_roll: float = 0.25             # random roll about the midrib [rad]
@@ -107,6 +112,7 @@ class PlantParams:
     fruit_min_height: float = 0.25      # no fruits below this fraction of plant height
     fruit_low_bias: float = 1.0         # 0 = fruits at any height, higher = more of them low on the plant
     fruit_spacing: float = 0.12         # min distance between the nodes of two fruits [m]
+    offshoot_fruit_spacing: float = 0.05  # the same for fruits on side shoots, which bunch closer
     max_fruits: int = 6
     ground: float = 0.0                 # soil height, fruits stay above it
 
@@ -231,7 +237,8 @@ class PlantGenerator:
         stem_types = {k: {**v, "child_length": p.offshoot_length, "node_densify": p.node_densify}
                       for k, v in STEM_TYPES.items()}
         self.stem_gen = StemGenerator(seed=self.prng.randrange(2 ** 31), presets=stem_types)
-        self.leaf_gen = LeafGenerator(p.leaf_species, seed=self.prng.randrange(2 ** 31))
+        self.leaf_gen = LeafGenerator(p.leaf_species, seed=self.prng.randrange(2 ** 31),
+                                      shared_materials=p.leaf_materials)
         self.fruit_gen = PepperGenerator(p.fruit_preset, seed=self.prng.randrange(2 ** 31))
 
         # 1-4. Stems, deciding the offspring of every node on the way
@@ -258,15 +265,18 @@ class PlantGenerator:
         self.fruit_spheres = []     # (centre, radius)
         # as many fruits as growth decided on, but moved to nodes picked with a
         # bias towards the bottom of the plant; a node that gets a fruit loses its leaf.
-        # Fruits keep fruit_spacing apart, unless that leaves too few (second pass).
+        # Fruits keep fruit_spacing apart (offshoot_fruit_spacing on side shoots),
+        # unless that leaves too few (second pass).
         n_fruits = min(p.max_fruits, sum(FRUIT in s.kinds for s in self.sites))
         order = self._fruit_order()
         fruited, placed = set(), []
-        for spacing in (p.fruit_spacing, 0.0):
+        for relax in (False, True):
             for site in order:
                 if len(plant.fruits) >= n_fruits:
                     break
                 pos = site.node.position
+                spacing = (0.0 if relax else
+                           p.fruit_spacing if site.stem.params.depth == 0 else p.offshoot_fruit_spacing)
                 if id(site) in fruited or any((pos - q).length < spacing for q in placed):
                     continue
                 fruit = self._add_fruit(site, f"{name}_fruit_{len(plant.fruits)}", collection)
@@ -324,7 +334,10 @@ class PlantGenerator:
                 self.sites.append(Site(stem, node, ["TIP"], node.tangent.copy()))
             else:
                 d = node.directions[0]
-                kind = rng.choices(list(weights), weights=list(weights.values()))[0]
+                w = dict(weights)
+                if OFFSHOOT in w:       # side shoots are more likely low on the stem
+                    w[OFFSHOOT] *= 1.0 + p.offshoot_low_bias * (1.0 - min(node.s / params.length, 1.0))
+                kind = rng.choices(list(w), weights=list(w.values()))[0]
                 if kind == OFFSHOOT and self._grow_child(stem, node, d, None, obstacles):
                     if rng.random() < p.leaf_with_offshoot:
                         # the shoot grows in the leaf axil: leaf turned a bit aside
@@ -404,10 +417,9 @@ class PlantGenerator:
             self.stem_trees = {s.obj.name: mesh_tree(s.obj, self.placement) for s in self.root.walk()}
         return self.stem_trees
 
-    def _fruit_collides(self, fruit):
-        """Pepper body mesh against this plant's stems and peppers, the room and the
-        plants grown before. Keeps the pepper's tree when it is free."""
-        body = mesh_tree(fruit, self.placement @ fruit.matrix_basis)
+    def _fruit_collides(self, body):
+        """Pepper body (geometry_tree, world space) against this plant's stems and
+        peppers, the room and the plants grown before. Keeps the tree when it is free."""
         if (any(trees_overlap(body, t) for t in self._stem_trees().values())
                 or any(trees_overlap(body, t) for t in self.fruit_trees)
                 or (self.obstacles is not None and self.obstacles.overlaps(body))):
@@ -415,13 +427,12 @@ class PlantGenerator:
         self.fruit_trees.append(body)
         return False
 
-    def _leaf_collides(self, leaf, site):
-        """Leaf mesh against this plant's stems (not the one it grows from, nor shoots
-        from the same node), peppers and leaves of other nodes, the room and the plants
-        grown before. Keeps the leaf's tree when it is free."""
+    def _leaf_collides(self, body, site):
+        """Leaf (geometry_tree, world space) against this plant's stems (not the one it
+        grows from, nor shoots from the same node), peppers and leaves of other nodes,
+        the room and the plants grown before. Keeps the tree when it is free."""
         node = site.node
         skip = {site.stem.obj.name} | {c.obj.name for c in node.children}
-        body = mesh_tree(leaf, self.placement @ leaf.matrix_basis)
         if (any(trees_overlap(body, t) for n, t in self._stem_trees().items() if n not in skip)
                 or any(trees_overlap(body, t) for t in self.fruit_trees)
                 or any(trees_overlap(body, t) for nid, t in self.leaf_trees if nid != id(node))
@@ -455,6 +466,7 @@ class PlantGenerator:
         attach = node.position + out * node.radius
 
         tries = 12
+        geometry = None         # the same pepper in every try, only the pose changes
         for k in range(tries):
             u = k / (tries - 1)
             h = Quaternion(UP, rng.gauss(0, 0.6 * u)) @ out
@@ -466,14 +478,17 @@ class PlantGenerator:
                 continue
             if self._hits_stems(centre, radius) or self._hits_fruits(centre, radius):
                 continue
-            fp.ripen_dir = tuple(rot.transposed() @ h)     # side away from the plant ripens first
-            fruit = self.fruit_gen.create(fp, name, collection)
-            tip = Vector(fruit["stem_tip"])
-            fruit.matrix_basis = Matrix.Translation(attach - rot @ tip) @ rot.to_4x4()
-            if self._fruit_collides(fruit):         # exact test: boxy shoulders vs stems, room, ...
-                for o in [fruit] + list(fruit.children):
-                    bpy.data.objects.remove(o, do_unlink=True)
+            if geometry is None:
+                geometry = pepper_geometry(fp)
+            (verts, faces, _), (_, _, tip) = geometry
+            basis = Matrix.Translation(attach - rot @ tip) @ rot.to_4x4()
+            # exact test (boxy shoulders vs stems, room, ...) before anything is built:
+            # removing objects again is slow in a full scene
+            if self._fruit_collides(geometry_tree(verts, faces, self.placement @ basis)):
                 continue
+            fp.ripen_dir = tuple(rot.transposed() @ h)     # side away from the plant ripens first
+            fruit = self.fruit_gen.create(fp, name, collection, geometry)
+            fruit.matrix_basis = basis
             fruit.parent = site.stem.obj
             fruit["plant_part"] = "fruit"
             self._next_index(fruit)
@@ -513,6 +528,13 @@ class PlantGenerator:
         lp.cols_per_side = max(round(lp.cols_per_side * p.leaf_resolution), 2)
         reach = lp.petiole_length + lp.length
         droop = lp.droop
+        # the swollen petiole base stays narrower than the stem it grows from, and
+        # starts deep enough that its widest ring is hidden inside the stem
+        stem_r = node.radius
+        lp.petiole_radius = min(lp.petiole_radius, 0.7 * stem_r)
+        lp.petiole_swell = min(lp.petiole_swell, max(0.85 * stem_r / lp.petiole_radius - 1.0, 0.0))
+        rb = lp.petiole_radius * (1.0 + lp.petiole_swell)
+        sink = min(0.8 * stem_r, 0.95 * math.sqrt(max(stem_r ** 2 - rb ** 2, 0.0)))
 
         radial = direction - t * direction.dot(t)
         if radial.length < 1e-6:
@@ -532,7 +554,7 @@ class PlantGenerator:
                     h = Vector((r.x, r.y, 0.0))
                 if h.length > 1e-6:
                     y = h.normalized() * math.cos(rise) + UP * math.sin(rise)
-            base = node.position + y * node.radius * 0.8
+            base = node.position + y * sink
             if any(self._hits_fruits(base + y * (reach * f), 0.25 * lp.length * lp.width_ratio)
                    for f in (0.3, 0.6, 1.0)):
                 continue
@@ -544,11 +566,13 @@ class PlantGenerator:
             # gravity bends the leaf by its component across the leaf:
             # full sag when level, little when pointing up or down
             lp.droop = droop * math.sqrt(max(1.0 - y.dot(UP) ** 2, 0.0))
-            leaf = self.leaf_gen.create(lp, name, collection)
-            leaf.matrix_basis = Matrix.Translation(base) @ rot.to_4x4()
-            if self._leaf_collides(leaf, site):      # exact test, else try another direction
-                bpy.data.objects.remove(leaf, do_unlink=True)
+            geometry = leaf_geometry(lp)
+            basis = Matrix.Translation(base) @ rot.to_4x4()
+            # exact test before the leaf is built, else try another direction
+            if self._leaf_collides(geometry_tree(geometry[0], geometry[1], self.placement @ basis), site):
                 continue
+            leaf = self.leaf_gen.create(lp, name, collection, geometry)
+            leaf.matrix_basis = basis
             leaf.parent = site.stem.obj
             leaf["plant_part"] = "leaf"
             self._next_index(leaf)
@@ -575,7 +599,8 @@ class PlantGenerator:
 # --------------------------------------------------------------------------
 
 
-if __name__ == "__main__":
+
+if __name__ == "__main__":         # only when run directly, not when main.py imports it
     from scene_reset import full_reset
     full_reset()
     remove_collection("Plants")

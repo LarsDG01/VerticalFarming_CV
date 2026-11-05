@@ -43,7 +43,8 @@ Approach
 6. Geometry     Rounded-square cross-section (superellipse) swept along the
                 center line, tapering and slowly winding.
 7. Material     Vertex attribute stem_wood (1 old/woody -> 0 young) drives a
-                brown -> dark green -> green gradient.
+                brown -> dark green -> green gradient; stem_streak (angle
+                around, length along) draws purple-brown streaks along the stem.
 
 All stems of a plant are built in plant-local coordinates and parented to the
 main stem object, so moving the main stem moves the whole plant.
@@ -101,6 +102,9 @@ class StemParams:
     flare_hold: float = 0.0             # full flare kept up to here, then it fades [m]
     base_scale: float = 1.0             # radius factor at s = 0, rising to 1 at flare_hold (stays inside the parent)
     node_swell: float = 0.15            # bulge at the nodes, fraction of radius
+    tip_swell: float = 1.6              # a stem that doesn't fork ends in a rounded knob this many
+    tip_min_radius: float = 0.0025      # times its tip radius (at least this) [m], which holds
+                                        # the bases of the tip leaves
 
     # Imperfections
     node_kink: float = 0.12             # zigzag: bends away from each side shoot [rad]
@@ -244,10 +248,23 @@ class Stem:
             hide = 1.5 * self.radius_at(self.grown_length)
             if left < hide:
                 r *= 0.6 + 0.4 * left / hide
-        else:                   # terminal bud: dome over the last radius
-            if left < r:
-                r *= math.sqrt(max(1.0 - (1.0 - left / r) ** 2, 0.04))
+        else:                   # terminal bud: thickens into a rounded knob around the tip node
+            R = self.tip_radius()
+            c = left - R                    # distance below the knob centre (< 0 above it)
+            if c > 2.0 * R:
+                pass
+            elif c > 0.0:                   # smooth ramp up to the knob radius
+                u = 1.0 - c / (2.0 * R)
+                r += (R - r) * u * u * (3.0 - 2.0 * u)
+            else:                           # half sphere closing the end
+                r = R * math.sqrt(max(1.0 - (c / R) ** 2, 0.04))
         return r
+
+    def tip_radius(self):
+        """Radius of the knob at the end of a stem that doesn't fork."""
+        p = self.params
+        r = self.radius_at(self.grown_length)
+        return max(p.tip_swell * r, p.tip_min_radius, r)
 
     def wood_at(self, s):
         p = self.params
@@ -408,7 +425,15 @@ class Stem:
             node.shares = shares
             self.nodes.append(node)
         else:
-            self.nodes.append(self._node("tip", end, []))
+            # the tip leaves grow from the centre of the end knob, inside it
+            R = self.tip_radius()
+            s = max(L - R, 0.0)
+            i = min(int(s / p.step_size), end - 1) if end > 0 else 0
+            node = self._node("tip", i, [])
+            if end > 0:                     # exactly at the knob centre, between two points
+                node.position = self.points[i].lerp(self.points[i + 1], s / p.step_size - i)
+            node.s, node.radius = s, R
+            self.nodes.append(node)
         return self.nodes
 
     def walk(self):
@@ -423,9 +448,18 @@ class Stem:
         m = p.profile_points
         e = max(p.squareness, 2.0)
         off = self.noise_offset
-        verts, wood = [], []
-        for i, (pos, (d, n1, n2)) in enumerate(zip(self.points, self.frames)):
-            s = i * p.step_size
+        verts, wood, streak = [], [], []
+        s0 = off.x % 10.0                       # each stem gets its own part of the streak pattern
+        # rings at the centre-line points, with extra rings over the end knob so it stays round
+        samples = []
+        knob = None if self.split else self.grown_length - 3.0 * self.tip_radius()
+        for i, (pos, frame) in enumerate(zip(self.points, self.frames)):
+            samples.append((i * p.step_size, pos, frame))
+            if knob is not None and i + 1 < len(self.points) and (i + 1) * p.step_size > knob:
+                for k in range(1, 4):
+                    f = k / 4
+                    samples.append(((i + f) * p.step_size, pos.lerp(self.points[i + 1], f), frame))
+        for s, pos, (d, n1, n2) in samples:
             r, w = self.mesh_radius_at(s), self.wood_at(s)
             # imperfections fade in after a fork base, which must stay inside the parent
             fade = min(s / p.flare_hold, 1.0) if p.flare_hold > 0 else 1.0
@@ -447,8 +481,9 @@ class Stem:
                 v += radial * (r * p.lump * fade * noise.noise(v * p.lump_scale + off))
                 verts.append(v)
                 wood.append(w)
+                streak += (c, sn, s0 + s)       # around (no seam) and along the stem
 
-        rings = len(self.points)
+        rings = len(samples)
         faces = [(i * m + j, i * m + (j + 1) % m, (i + 1) * m + (j + 1) % m, (i + 1) * m + j)
                  for i in range(rings - 1) for j in range(m)]
         faces.append(tuple(reversed(range(m))))                       # base cap
@@ -458,6 +493,8 @@ class Stem:
         me.from_pydata([tuple(v) for v in verts], [], faces)
         attr = me.attributes.new("stem_wood", 'FLOAT', 'POINT')
         attr.data.foreach_set("value", wood)
+        attr = me.attributes.new("stem_streak", 'FLOAT_VECTOR', 'POINT')
+        attr.data.foreach_set("vector", streak)
         smooth = [True] * len(me.polygons)
         smooth[-2:] = [False, False]
         me.polygons.foreach_set("use_smooth", smooth)
@@ -593,7 +630,8 @@ def _rgb(h, s, v):
 
 
 def build_stem_material(name="Stem_mat", rng=None):
-    """green (young) -> dark green -> brown (woody) along the stem_wood attribute."""
+    """green (young) -> dark green -> brown (woody) along the stem_wood attribute,
+    with spotty purple-brown streaks along the stem (stem_streak attribute)."""
     rng = rng or random.Random()
     mat = bpy.data.materials.new(name)
     if mat.node_tree is None:             # Blender < 5
@@ -650,11 +688,58 @@ def build_stem_material(name="Stem_mat", rng=None):
     link(blotch_mask.outputs["Result"], dark.inputs[0])
     link(ramp.outputs["Color"], dark.inputs[6])
     dark.inputs[7].default_value = (0.45, 0.4, 0.3, 1.0)
+
+    # Purple-brown (anthocyanin) striations along the stem: contour lines of a noise
+    # that is stretched along the stem (stem_streak = cos, sin around, s along),
+    # broken into dashes and spots by a second noise, strongest on woody parts.
+    def math_node(op, *values, clamp=False):
+        n = new('ShaderNodeMath')
+        n.operation, n.use_clamp = op, clamp
+        for sock, v in zip(n.inputs, values):
+            if isinstance(v, bpy.types.NodeSocket):
+                link(v, sock)
+            else:
+                sock.default_value = v
+        return n.outputs[0]
+
+    def stretched_noise(scale_around, scale_along, detail, w):
+        vec = new('ShaderNodeVectorMath')
+        vec.operation = 'MULTIPLY'
+        link(sattr.outputs["Vector"], vec.inputs[0])
+        vec.inputs[1].default_value = (scale_around, scale_around, scale_along)
+        n = new('ShaderNodeTexNoise')
+        n.noise_dimensions = '4D'
+        n.inputs["Scale"].default_value = 1.0
+        n.inputs["Detail"].default_value = detail
+        n.inputs["W"].default_value = w
+        link(vec.outputs["Vector"], n.inputs["Vector"])
+        return n.outputs["Fac"]
+
+    sattr = new('ShaderNodeAttribute')
+    sattr.attribute_name = "stem_streak"
+    w = rng.uniform(0, 100)
+    around = rng.uniform(5.0, 7.0)                    # more = more lines around the stem
+    lines = stretched_noise(around, rng.uniform(8.0, 14.0), 2.0, w)
+    width = rng.uniform(0.045, 0.07)
+    lines = math_node('SUBTRACT', 1.0, math_node('DIVIDE', math_node('ABSOLUTE', math_node('SUBTRACT', lines, 0.5)),
+                                                width), clamp=True)
+    lines = math_node('MULTIPLY', lines, 1.6, clamp=True)                  # solid core, soft edges
+    broken = stretched_noise(around * 0.7, rng.uniform(40.0, 80.0), 3.0, w + 7.3)
+    broken = math_node('MULTIPLY', math_node('SUBTRACT', broken, rng.uniform(0.3, 0.4)), 6.0, clamp=True)
+    amount = rng.uniform(0.75, 1.0)                   # cultivar: how much anthocyanin
+    strength = math_node('MULTIPLY', math_node('MULTIPLY_ADD', attr.outputs["Fac"], 0.3, 0.7), amount)
+    streak_fac = math_node('MULTIPLY', math_node('MULTIPLY', lines, broken), strength, clamp=True)
+    purple = new('ShaderNodeMix')
+    purple.data_type = 'RGBA'
+    link(streak_fac, purple.inputs[0])
+    link(dark.outputs[2], purple.inputs[6])
+    purple.inputs[7].default_value = _rgb(rng.uniform(0.88, 1.03), rng.uniform(0.5, 0.7), rng.uniform(0.16, 0.24))
+
     streaked = new('ShaderNodeMix')
     streaked.data_type = 'RGBA'
     streaked.blend_type = 'OVERLAY'
     streaked.inputs[0].default_value = 0.25
-    link(dark.outputs[2], streaked.inputs[6])
+    link(purple.outputs[2], streaked.inputs[6])
     link(streak.outputs["Color"], streaked.inputs[7])
 
     rough = new('ShaderNodeMapRange')

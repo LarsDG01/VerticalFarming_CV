@@ -59,13 +59,17 @@ class LeafParams:
     twist: float = 0.0             # rotation about the midrib, radians, base -> tip
     side_bend: float = 0.0         # midrib bends sideways (fraction of length)
     blade_angle: float = 0.15      # blade raised vs. petiole, radians
-    ruffle_amp: float = 0.0        # wavy edge (lettuce), fraction of half width
+    ruffle_amp: float = 0.0        # wavy edge, fraction of half width
     ruffle_freq: float = 6.0       # waves per leaf length (roughly)
     noise_amp: float = 0.01        # overall lumpiness, fraction of length
 
     # Petiole (leaf stalk)
     petiole_length: float = 0.015
     petiole_radius: float = 0.0012
+    petiole_swell: float = 0.35    # extra radius where it joins the stem (pulvinus), fraction
+    petiole_swell_length: float = 3.0  # how fast that thickening tapers off, in petiole radii
+    midrib_extent: float = 0.6     # the petiole runs on under the blade as a raised midrib,
+                                   # tapering out over this fraction of the blade length
 
     # Appearance (HSV in display space)
     hue: float = 0.29
@@ -95,7 +99,6 @@ class LeafParams:
     sheen: float = 0.1             # soft velvet glow at grazing angles
     necrosis: float = 0.0          # 0 none -> 1 dry brown margin and tip
     spots: float = 0.0             # 0 none -> 1 many small spots
-    holes: float = 0.0             # 0 none -> 1 insect holes and edge bites
     dust: float = 0.0              # dull film on the upper side
 
     # Detail
@@ -138,6 +141,7 @@ SPECIES = {
         ruffle_amp=(0.0, 0.05), ruffle_freq=(4.0, 7.0), noise_amp=(0.006, 0.02),
         vein_depth=(0.001, 0.003), pucker=(0.0, 0.22), blister=(0.0, 0.6),
         petiole_length=(0.025, 0.075), petiole_radius=(0.0016, 0.0028), petiole_bend=(-0.3, 0.6),
+        petiole_swell=(0.8, 1.2), petiole_swell_length=(1.5, 2.5), midrib_extent=(0.5, 0.8),
         petiole_purple=(-0.6, 0.6),
         hue=(0.26, 0.33), saturation=(0.6, 0.88), value=(0.16, 0.3), mottle=(0.03, 0.12),
         vein_count=(5, 9), vein_slope=(0.55, 0.95), vein_strength=(0.25, 0.5), vein_curve=(1.3, 2.4),
@@ -145,57 +149,9 @@ SPECIES = {
         vein_secondary=(0.12, 0.35), vein_relief=(0.4, 0.9), vein_color_shift=(0.02, 0.07),
         midrib_width=(0.04, 0.08), base_tint=(0.05, 0.3),
         underside_lighten=(0.25, 0.5), underside_desat=(0.2, 0.4), underside_roughness=(0.6, 0.8),
-        yellowing=(-0.15, 0.2), necrosis=(-0.2, 0.2), spots=(-0.25, 0.25), holes=(-0.3, 0.2),
+        yellowing=(-0.15, 0.2), necrosis=(-0.2, 0.2), spots=(-0.25, 0.25),
         dust=(0.0, 0.15), gloss=(0.25, 0.55), gloss_roughness=(0.1, 0.25), sheen=(0.03, 0.15),
         roughness=(0.28, 0.45), translucency=(0.15, 0.32), rows=96, cols_per_side=24,
-    ),
-    "basil": dict(
-        length=(0.04, 0.08), width_ratio=(0.45, 0.62), widest_at=(0.33, 0.45),
-        fullness=(0.7, 0.95), serration_depth=(0.0, 0.03), serration_count=(5, 9),
-        fold=(0.15, 0.35), cup=(-0.45, -0.1), curl=(0.2, 0.7), twist=(-0.3, 0.3),
-        side_bend=(-0.05, 0.05), blade_angle=(0.0, 0.3), noise_amp=(0.005, 0.015),
-        petiole_length=(0.01, 0.025), petiole_radius=(0.0008, 0.0014),
-        hue=(0.27, 0.31), saturation=(0.6, 0.8), value=(0.28, 0.42),
-        vein_count=(6, 9), vein_strength=(0.25, 0.45), yellowing=(0.0, 0.15),
-        roughness=(0.3, 0.45),
-        gloss=(0.2, 0.45), vein_secondary=(0.15, 0.3), spots=(-0.3, 0.15), holes=(-0.3, 0.15),
-    ),
-    "lettuce": dict(
-        length=(0.10, 0.22), width_ratio=(0.65, 0.95), widest_at=(0.6, 0.75),
-        fullness=(0.45, 0.65), fold=(0.05, 0.15), cup=(0.1, 0.45),
-        curl=(-0.2, 0.6), twist=(-0.4, 0.4), side_bend=(-0.08, 0.08),
-        blade_angle=(0.1, 0.5), ruffle_amp=(0.08, 0.25), ruffle_freq=(5.0, 10.0),
-        noise_amp=(0.015, 0.035), petiole_length=(0.005, 0.02),
-        petiole_radius=(0.002, 0.004),
-        hue=(0.21, 0.27), saturation=(0.45, 0.7), value=(0.45, 0.65),
-        vein_count=(8, 12), vein_slope=(1.0, 1.4), vein_strength=(0.3, 0.55),
-        midrib_width=(0.06, 0.1), yellowing=(0.0, 0.2), roughness=(0.35, 0.5),
-        translucency=(0.25, 0.4), rows=48, cols_per_side=12,
-        gloss=(0.05, 0.2), sheen=(0.1, 0.25), vein_curve=(1.1, 1.5), vein_relief=(0.3, 0.6),
-        necrosis=(-0.3, 0.2), holes=(-0.3, 0.1),
-    ),
-    "spinach": dict(
-        length=(0.07, 0.14), width_ratio=(0.45, 0.65), widest_at=(0.28, 0.4),
-        fullness=(0.6, 0.8), fold=(0.1, 0.25), cup=(-0.15, 0.2), curl=(0.1, 0.5),
-        twist=(-0.3, 0.3), side_bend=(-0.05, 0.05), blade_angle=(0.0, 0.3),
-        ruffle_amp=(0.0, 0.06), noise_amp=(0.015, 0.04),
-        petiole_length=(0.03, 0.07), petiole_radius=(0.0015, 0.0025),
-        hue=(0.28, 0.33), saturation=(0.6, 0.85), value=(0.18, 0.3),
-        vein_count=(5, 8), vein_strength=(0.2, 0.4), yellowing=(0.0, 0.15),
-        roughness=(0.25, 0.4), rows=40,
-        gloss=(0.3, 0.55), vein_relief=(0.5, 0.9), necrosis=(-0.2, 0.15), spots=(-0.2, 0.2),
-    ),
-    "strawberry_leaflet": dict(
-        length=(0.04, 0.07), width_ratio=(0.6, 0.8), widest_at=(0.5, 0.62),
-        fullness=(0.6, 0.8), serration_depth=(0.06, 0.12), serration_count=(9, 14),
-        fold=(0.25, 0.45), cup=(-0.1, 0.1), curl=(0.1, 0.35), twist=(-0.2, 0.2),
-        blade_angle=(0.0, 0.25), noise_amp=(0.005, 0.015),
-        petiole_length=(0.002, 0.006), petiole_radius=(0.0008, 0.0012),
-        hue=(0.27, 0.31), saturation=(0.5, 0.75), value=(0.25, 0.38),
-        vein_count=(9, 14), vein_slope=(0.5, 0.8), vein_strength=(0.4, 0.6),
-        yellowing=(0.0, 0.2), roughness=(0.4, 0.55), rows=72,
-        gloss=(0.1, 0.3), vein_curve=(1.0, 1.3), vein_relief=(0.6, 1.0), sheen=(0.15, 0.3),
-        necrosis=(-0.2, 0.25), spots=(-0.2, 0.3),
     ),
 }
 
@@ -205,12 +161,17 @@ SPECIES = {
 # --------------------------------------------------------------------------
 
 class LeafGenerator:
-    """Samples random LeafParams for a species and builds leaf objects."""
+    """Samples random LeafParams for a species and builds leaf objects.
 
-    def __init__(self, species="pepper", seed=None, overrides=None):
+    shared_materials: (age bins, variants per bin) to share a few materials between
+    all leaves of the species (see shared_leaf_material), None = one per leaf."""
+
+    def __init__(self, species="pepper", seed=None, overrides=None, shared_materials=None):
+        self.species = species if isinstance(species, str) else "custom"
         if isinstance(species, str):
             species = SPECIES[species]
         self.ranges = {**species, **(overrides or {})}
+        self.shared_materials = shared_materials
         self.seed = seed if seed is not None else random.randrange(2 ** 31)
         self.rng = random.Random(self.seed)
 
@@ -237,7 +198,7 @@ class LeafGenerator:
     def _apply_age(kw):
         """Tie traits to leaf age, as on a real plant: young leaves are small,
         light, yellow-green, very glossy and clean; old leaves are full size,
-        darker, duller and collect yellowing, spots, holes and dry edges."""
+        darker, duller and collect yellowing, spots and dry edges."""
         age = kw["age"]
         d = LeafParams()
         get = lambda k: kw.get(k, getattr(d, k))
@@ -252,8 +213,7 @@ class LeafGenerator:
         kw["gloss_roughness"] = get("gloss_roughness") * (0.85 + 0.5 * age)
         kw["translucency"] = get("translucency") * (1.3 - 0.5 * age)
         kw["pucker"] = get("pucker") * (1.2 - 0.4 * age)       # young leaves a bit more crinkled
-        for k, w in (("yellowing", 0.25), ("necrosis", 0.25), ("spots", 0.3),
-                     ("holes", 0.3), ("dust", 0.15)):
+        for k, w in (("yellowing", 0.25), ("necrosis", 0.25), ("spots", 0.3), ("dust", 0.15)):
             kw[k] = get(k) + w * (2.0 * age - 1.0)
 
     def create_random(self, name="Leaf", collection=None, **overrides):
@@ -261,13 +221,22 @@ class LeafGenerator:
 
     # ----------------------------------------------------------------- build
 
-    def create(self, p: LeafParams, name="Leaf", collection=None):
-        """Build one leaf object from parameters."""
-        mesh = build_leaf_mesh(p, name)
-        mesh.materials.append(build_leaf_material(p, name))
+    def create(self, p: LeafParams, name="Leaf", collection=None, geometry=None):
+        """Build one leaf object from parameters (geometry: leaf_geometry(p), if made already)."""
+        mesh = build_leaf_mesh(p, name, geometry)
+        mat = (shared_leaf_material(p, self.species, *self.shared_materials) if self.shared_materials
+               else build_leaf_material(p, name))
+        mesh.materials.append(mat)
         obj = bpy.data.objects.new(name, mesh)
         (collection or bpy.context.scene.collection).objects.link(obj)
         obj["leaf"] = asdict(p)          # parameters as labels / for reproducing it
+        # per-leaf inputs of the material: detail scale, and this leaf's colour
+        # relative to the leaf the material was made for
+        h, s, v = mat["leaf_hsv"]
+        obj["leaf_len"] = p.length
+        obj["leaf_hue_shift"] = p.hue - h
+        obj["leaf_sat_scale"] = p.saturation / s
+        obj["leaf_val_scale"] = (p.value / v) ** 2.2     # display -> linear
         return obj
 
 
@@ -403,7 +372,9 @@ def _droop(verts, p, steps=64):
     return out
 
 
-def build_leaf_mesh(p: LeafParams, name="Leaf"):
+def leaf_geometry(p: LeafParams):
+    """Leaf vertices, faces, uvs and attributes as plain lists (no Blender data yet),
+    so a pose can be tested for collisions before the leaf is built."""
     rows = max(p.rows, p.serration_count * 6, 8)
     cps = max(p.cols_per_side, 2)
     wmax = 0.5 * p.width_ratio * p.length
@@ -447,14 +418,21 @@ def build_leaf_mesh(p: LeafParams, name="Leaf"):
         for j in range(2 * cps):
             faces.append((r0[j], r0[j + 1], r1[j + 1], r1[j]))
 
-    # Petiole: tapered stalk from the origin to the blade base, swollen at the
-    # base (pulvinus), with a channel along the top and a slight arch
+    # Petiole: tapered stalk from the origin to the blade base, swollen where it
+    # joins the stem (pulvinus) and quickly narrowing, with a channel along the
+    # top and a slight arch. Rings are denser at the base for a smooth flare.
     if p.petiole_length > 0:
-        sides, rings = 10, 14
+        sides, rings = 10, 16
+        swell_len = max(p.petiole_swell_length * p.petiole_radius, 1e-6)
+
+        def petiole_r(f):
+            swell = p.petiole_swell * math.exp(-f * p.petiole_length / swell_len)
+            return p.petiole_radius * (1.0 - 0.3 * f) * (1.0 + swell)
+
         ring_ids = []
         for k in range(rings + 1):
-            f = k / rings
-            r = p.petiole_radius * (1.0 - 0.3 * f) * (1.0 + 0.35 * math.exp(-f * 12.0))
+            f = (k / rings) ** 1.8
+            r = petiole_r(f)
             zc = p.petiole_bend * p.petiole_length * 0.25 * math.sin(math.pi * f)
             ids = []
             for a in range(sides):
@@ -467,13 +445,66 @@ def build_leaf_mesh(p: LeafParams, name="Leaf"):
                 record(0.0, 0.0, 0.0, 0.0, 0.0, 1.0 - 0.9 * f)
                 ids.append(len(verts) - 1)
             ring_ids.append(ids)
+        # On under the blade: the stalk follows the midrib (same bending as the
+        # blade), sinking below it so only a raised rib shows underneath, keeps
+        # its thickness for a while and then tapers to a point.
+        if p.midrib_extent > 0:
+            r_end = petiole_r(1.0)
+            dx = 0.01 * wmax
+
+            def midrib(t):
+                vc = _vein_coord(p, t, 0.0, offset)
+                return Vector(_deform(p, 0.0, t * p.length, 0.0, t, wmax, offset, vc))
+
+            mr = max(round(rows * p.midrib_extent * 0.6), 6)
+            for k in range(1, mr + 1):
+                u = k / mr                                   # 0 blade base .. 1 rib end
+                t = u * p.midrib_extent
+                c0 = midrib(t)
+                along = (midrib(min(t + 0.01, 1.0)) - midrib(max(t - 0.01, 0.0))).normalized()
+                vc = _vein_coord(p, t, 0.0, offset)
+                across = (Vector(_deform(p, dx, t * p.length, dx / wmax, t, wmax, offset, vc))
+                          - Vector(_deform(p, -dx, t * p.length, -dx / wmax, t, wmax, offset, vc)))
+                n = across.cross(along).normalized()         # blade top side
+                bx = along.cross(n).normalized()
+                r = r_end * (1.0 - u * u) ** 0.8
+                centre = c0 - n * r * 0.7 * min(u / 0.15, 1.0)   # sinks in just after the blade base
+                if k == mr:                                  # pointed end
+                    verts.append(tuple(centre))
+                    uvs.append((0.5, t))
+                    record(t, 0.0, 0.0, 0.0, 0.0, 0.0)
+                    end = len(verts) - 1
+                    for a in range(sides):
+                        faces.append((ring_ids[-1][a], end, ring_ids[-1][(a + 1) % sides]))
+                    break
+                ids = []
+                for a in range(sides):
+                    ang = 2.0 * math.pi * a / sides
+                    verts.append(tuple(centre + (bx * math.cos(ang) + n * math.sin(ang)) * r))
+                    uvs.append((0.5, t))
+                    record(t, 0.0, 0.0, 0.0, 0.0, 0.0)          # coloured like the midrib
+                    ids.append(len(verts) - 1)
+                ring_ids.append(ids)
+
         for r0, r1 in zip(ring_ids, ring_ids[1:]):
             for a in range(sides):
                 b = (a + 1) % sides
                 faces.append((r0[a], r1[a], r1[b], r0[b]))
+        # rounded cap closing the base, in case it shows outside a thin stem
+        r0 = p.petiole_radius * (1.0 + p.petiole_swell)
+        verts.append((0.0, -0.5 * r0, 0.0))
+        uvs.append((0.5, 0.0))
+        record(0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+        cap = len(verts) - 1
+        for a in range(sides):
+            faces.append((ring_ids[0][a], ring_ids[0][(a + 1) % sides], cap))
 
-    verts = _droop(verts, p)
+    return _droop(verts, p), faces, uvs, attrs
 
+
+def build_leaf_mesh(p: LeafParams, name="Leaf", geometry=None):
+    """Mesh from leaf_geometry(p) (or the geometry already made for it)."""
+    verts, faces, uvs, attrs = geometry or leaf_geometry(p)
     me = bpy.data.meshes.new(name)
     me.from_pydata(verts, [], faces)
     me.update()
@@ -509,16 +540,20 @@ def _input(node, names):
 
 
 def build_leaf_material(p: LeafParams, name="Leaf"):
-    """Procedural leaf skin. Everything is in object space (metres) or in the
-    leaf attributes (leaf_t along, leaf_u across, leaf_edge), so any leaf size
-    or shape gets the same detail scale.
+    """Procedural leaf skin. Everything is in object space divided by the leaf
+    length, or in the leaf attributes (leaf_t along, leaf_u across, leaf_edge),
+    so any leaf size or shape gets the same detail scale.
+
+    The material can be shared between leaves (shared_leaf_material): the leaf
+    length, its hue / saturation / value relative to p (object properties set by
+    LeafGenerator.create) and the noise seed (Object Info random) come per object.
 
     Layers: mottled blade with a paler base -> arching lateral veins, a vein
     loop along the margin, a fine areole network -> yellowing, dry necrotic
     margin/tip, spots -> dust (top only). The underside is paler, greyer and
     matte with raised veins; the top has a waxy clear coat. Light passes
-    through the blade but less through veins and dead tissue. Insect holes
-    and edge bites are cut with alpha.
+    through the blade but less through veins and dead tissue. No insect
+    holes or bites: the plants grow in a controlled, pest-free environment.
     """
     mat = bpy.data.materials.new(name)
     if mat.node_tree is None:              # Blender < 5
@@ -527,8 +562,6 @@ def build_leaf_material(p: LeafParams, name="Leaf"):
     nodes, links = nt.nodes, nt.links
     nodes.clear()
     rng = random.Random(p.seed + 7)
-    W = (p.seed % 10000) * 0.37
-    L = p.length
     pos = [0]                              # running node x position
 
     def node(kind, y=0, **props):
@@ -576,24 +609,32 @@ def build_leaf_material(p: LeafParams, name="Leaf"):
         links.new(vor.outputs["Color"], sep.inputs["Color"])
         return sep.outputs[0]
 
-    def attribute(attr_name):
-        return node('ShaderNodeAttribute', 2, attribute_name=attr_name).outputs["Fac"]
+    def attribute(attr_name, kind='GEOMETRY'):
+        return node('ShaderNodeAttribute', 2, attribute_type=kind, attribute_name=attr_name).outputs["Fac"]
 
-    coords = node('ShaderNodeTexCoord', 2).outputs["Object"]
+    raw = node('ShaderNodeTexCoord', 2).outputs["Object"]
+    scaled = node('ShaderNodeVectorMath', 2, operation='SCALE')     # object space in leaf lengths
+    links.new(raw, scaled.inputs[0])
+    connect(op('DIVIDE', 1.0, attribute("leaf_len", 'OBJECT')), scaled.inputs["Scale"])
+    coords = scaled.outputs["Vector"]
+    seed = op('MULTIPLY', node('ShaderNodeObjectInfo', 2).outputs["Random"], 3700.0)
+
+    def W(k=0.0):                          # noise seed: per object, plus an offset per layer
+        return op('ADD', seed, k) if k else seed
 
     def noise_tex(scale, w, detail=4.0, vector=None):
         n = node('ShaderNodeTexNoise', -1, noise_dimensions='4D')
         connect(vector or coords, n.inputs["Vector"])
         n.inputs["Scale"].default_value = scale
         n.inputs["Detail"].default_value = detail
-        n.inputs["W"].default_value = w
+        connect(w, n.inputs["W"])
         return n
 
     def voronoi(scale, w, feature='F1', vector=None):
         n = node('ShaderNodeTexVoronoi', -1, voronoi_dimensions='4D', feature=feature)
         connect(vector or coords, n.inputs["Vector"])
         n.inputs["Scale"].default_value = scale
-        n.inputs["W"].default_value = w
+        connect(w, n.inputs["W"])
         return n
 
     t = attribute("leaf_t")
@@ -601,8 +642,8 @@ def build_leaf_material(p: LeafParams, name="Leaf"):
     xa = op('ABSOLUTE', attribute("leaf_x"))
     edge = attribute("leaf_edge")
     backside = node('ShaderNodeNewGeometry', 2).outputs["Backfacing"]
-    big = noise_tex(8.0 / L, W)                        # broad colour patches
-    small = noise_tex(35.0 / L, W + 1.3, detail=2.0)   # finer blotching
+    big = noise_tex(8.0, W())                         # broad colour patches
+    small = noise_tex(35.0, W(1.3), detail=2.0)       # finer blotching
 
     # ---- veins (0 blade .. 1 vein)
     # laterals: zeros of sin(leaf_vein), the same vein layout the mesh relief
@@ -621,12 +662,12 @@ def build_leaf_material(p: LeafParams, name="Leaf"):
     mid_w = op('MULTIPLY', op('SUBTRACT', 1.0, op('MULTIPLY', t, 0.7)), p.midrib_width)
     midrib = op('POWER', op('SUBTRACT', 1.0, op('DIVIDE', xa, mid_w), clamp=True), 2.0)
     # fine network: cell borders of a Voronoi pattern; cell centres are the areoles
-    cells = voronoi(45.0 / L, W + 2.1, 'DISTANCE_TO_EDGE')
+    cells = voronoi(45.0, W(2.1), 'DISTANCE_TO_EDGE')
     net = op('MULTIPLY', remap(cells.outputs["Distance"], 0.0, 0.06, 1.0, 0.0),
              op('MULTIPLY', op('SUBTRACT', 1.0, op('POWER', edge, 4.0)), p.vein_secondary))
     areole = remap(cells.outputs["Distance"], 0.03, 0.3)
     # third, finest order of veinlets inside the areoles
-    fine = voronoi(130.0 / L, W + 6.6, 'DISTANCE_TO_EDGE')
+    fine = voronoi(130.0, W(6.6), 'DISTANCE_TO_EDGE')
     net = op('MAXIMUM', net, op('MULTIPLY', remap(fine.outputs["Distance"], 0.0, 0.05, 1.0, 0.0),
                                 op('MULTIPLY', op('SUBTRACT', 1.0, edge), p.vein_secondary * 0.45)))
     veins = op('MAXIMUM', op('MAXIMUM', midrib, laterals), op('MAXIMUM', marginal, net))
@@ -649,6 +690,14 @@ def build_leaf_material(p: LeafParams, name="Leaf"):
         col = mix(op('MULTIPLY', op('POWER', pet, 3.0), p.petiole_purple), col,
                   _rgb(rng.uniform(0.85, 0.95), 0.55, v * 0.9))
 
+    # this leaf's own colour, relative to p (no change when the material isn't shared)
+    tint = node('ShaderNodeHueSaturation', 1)
+    links.new(col, tint.inputs["Color"])
+    connect(op('ADD', attribute("leaf_hue_shift", 'OBJECT'), 0.5), tint.inputs["Hue"])
+    connect(attribute("leaf_sat_scale", 'OBJECT'), tint.inputs["Saturation"])
+    connect(attribute("leaf_val_scale", 'OBJECT'), tint.inputs["Value"])
+    col = tint.outputs["Color"]
+
     # yellowing: from the margin inwards, patchy
     if p.yellowing > 0:
         ymask = op('MULTIPLY', op('MULTIPLY', op('POWER', edge, 2.0), p.yellowing * 2.0),
@@ -668,7 +717,7 @@ def build_leaf_material(p: LeafParams, name="Leaf"):
 
     # spots: small chlorotic (pale) or brown spots, in random Voronoi cells
     if p.spots > 0:
-        sv = voronoi(120.0 / L, W + 5.5)
+        sv = voronoi(120.0, W(5.5))
         dot = remap(sv.outputs["Distance"], 0.3, 0.18)
         keep = op('MULTIPLY', op('SUBTRACT', cell_random(sv), 1.0 - p.spots * 1.5), 20.0, clamp=True)
         spot_col = _rgb(0.14, 0.5, 0.55) if rng.random() < 0.5 else _rgb(0.07, 0.55, 0.22)
@@ -702,7 +751,7 @@ def build_leaf_material(p: LeafParams, name="Leaf"):
     vein_bump.inputs["Distance"].default_value = 0.0003
     relief = op('MAXIMUM', op('MAXIMUM', midrib, laterals), op('MULTIPLY', op('MAXIMUM', marginal, net), 0.3))
     links.new(op('MULTIPLY', relief, side), vein_bump.inputs["Height"])
-    micro = noise_tex(2500.0, W + 9.1, detail=2.0)
+    micro = noise_tex(2500.0, W(9.1), detail=2.0, vector=raw)     # fixed size in metres
     micro_bump = node('ShaderNodeBump', -2)
     micro_bump.inputs["Strength"].default_value = 0.06
     micro_bump.inputs["Distance"].default_value = 0.0001
@@ -738,41 +787,31 @@ def build_leaf_material(p: LeafParams, name="Leaf"):
     links.new(amount, surface.inputs[0])
     links.new(bsdf.outputs["BSDF"], surface.inputs[1])
     links.new(trans.outputs["BSDF"], surface.inputs[2])
-    shader = surface.outputs["Shader"]
-
-    # ---- insect holes and edge bites (alpha cut), never through the midrib
-    if p.holes > 0:
-        wobble = noise_tex(60.0 / L, W + 3.3, detail=3.0)
-        warped = node('ShaderNodeVectorMath', -1, operation='MULTIPLY_ADD')
-        links.new(wobble.outputs["Color"], warped.inputs[0])
-        warped.inputs[1].default_value = (0.004 * L / 0.08,) * 3
-        links.new(coords, warped.inputs[2])
-        hv = voronoi(6.0 / L, W + 4.4, vector=warped.outputs["Vector"])
-        r = 0.15 + 0.35 * p.holes
-        hole = remap(hv.outputs["Distance"], r, r - 0.03)
-        hole = op('MULTIPLY', hole, op('MULTIPLY', op('SUBTRACT', cell_random(hv), 1.0 - p.holes * 1.5),
-                                       20.0, clamp=True))
-        bite = op('MULTIPLY', op('MULTIPLY', op('SUBTRACT', edge, 0.8), 5.0, clamp=True),
-                  op('MULTIPLY', op('SUBTRACT', wobble.outputs["Fac"], 0.62 - 0.3 * p.holes), 12.0, clamp=True))
-        cut = op('MULTIPLY', op('MAXIMUM', hole, bite),
-                 op('MULTIPLY', op('SUBTRACT', ua, 0.15), 10.0, clamp=True))
-        clear = node('ShaderNodeBsdfTransparent', -1)
-        final = node('ShaderNodeMixShader', 0)
-        links.new(op('SUBTRACT', 1.0, op('ROUND', cut)), final.inputs[0])   # hard cut edges
-        links.new(clear.outputs["BSDF"], final.inputs[1])
-        links.new(shader, final.inputs[2])
-        shader = final.outputs["Shader"]
-        if hasattr(mat, "surface_render_method"):        # EEVEE Next (4.2+)
-            mat.surface_render_method = 'DITHERED'
-        if hasattr(mat, "blend_method"):                 # legacy EEVEE
-            mat.blend_method = 'CLIP'
-        if hasattr(mat, "shadow_method"):
-            mat.shadow_method = 'CLIP'
-
     out = node('ShaderNodeOutputMaterial', 0)
-    links.new(shader, out.inputs["Surface"])
+    links.new(surface.outputs["Shader"], out.inputs["Surface"])
     mat.use_backface_culling = False
     mat.diffuse_color = base                # viewport colour
+    mat["leaf_hsv"] = (h, s, v)             # the colour leaves using it are relative to
+    return mat
+
+
+_shared = {}        # (species, age bin, variant) -> material, see shared_leaf_material
+
+
+def shared_leaf_material(p: LeafParams, species="pepper", age_bins=8, variants=4):
+    """One of age_bins x variants materials shared by the leaves of a species, made
+    from the first leaf that needs it. Leaves of a similar age get the same damage
+    and finish (yellowing, spots, gloss...); hue, saturation, value, size and the
+    noise pattern stay per leaf. Building a material per leaf is slow and gives
+    EEVEE a thousand materials per scene; a scene reset rebuilds the pool."""
+    key = (species, min(int(p.age * age_bins), age_bins - 1), p.seed % variants)
+    mat = _shared.get(key)
+    try:
+        if mat is not None and mat.name:        # removed (scene reset) -> ReferenceError
+            return mat
+    except ReferenceError:
+        pass
+    mat = _shared[key] = build_leaf_material(p, f"Leaf_{species}_age{key[1]}_{key[2]}")
     return mat
 
 

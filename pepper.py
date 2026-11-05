@@ -17,8 +17,9 @@ Approach
                 unevenly spaced lobes, each with its own crease depth, foot
                 length and top/bottom bulge, one shoulder higher than the
                 other, large soft dents and small noise bumps.
-5. Stem         A ridged, curved tube that flares into a star-shaped calyx
-                lying on the shoulders. It is a separate child object, so it
+5. Stem         A ridged, curved tube, thick at the fruit and thinning towards
+                the plant, that flares into a star-shaped calyx lying on the
+                shoulders. It is a separate child object, so it
                 gets its own mask and label.
 6. Material     A glossy skin coloured by ripeness: young green -> deep green
                 (full size) -> turning (brownish for red) -> mature colour ->
@@ -75,7 +76,8 @@ class PepperParams:
 
     # Stem and calyx
     stem_length: float = 0.03
-    stem_radius: float = 0.004
+    stem_radius: float = 0.01       # at the fruit, just above the calyx
+    stem_taper: float = 0.5         # tip radius = stem_radius * (1 - stem_taper)
     stem_tilt: float = 0.15         # radians from vertical at the base
     stem_bend: float = 0.6          # extra bend towards the tip, radians
     calyx_radius: float = 0.03
@@ -104,7 +106,28 @@ class PepperParams:
     rings: int = 56
 
     seed: int = 0
-    
+
+# Presets: (min, max) is sampled uniformly, {option: weight} is a weighted
+# choice, and a plain value is used as-is. green_patches and blemish ranges
+# start below 0 on purpose: anything <= 0 means "none", so a share of the
+# peppers come out clean.
+PEPPER_TYPES = {
+    "bell": dict(
+        height=(0.08, 0.11), width=(0.075, 0.10), lobes={3: 1, 4: 3},
+        lobe_depth=(0.08, 0.18), lobe_sharpness=(0.35, 0.6), lobe_variation=(0.08, 0.22),
+        lobe_twist=(-0.3, 0.3), squareness=(2.6, 3.6), taper=(0.05, 0.25),
+        top_dip=(0.08, 0.15), top_dip_width=(0.3, 0.42), bottom_dimple=(0.04, 0.1),
+        foot_depth=(0.04, 0.12), ovality=(0.0, 0.12), lean=(0.0, 0.12),
+        bumpiness=(0.005, 0.02),
+        lobe_spacing=(0.1, 0.6), lobe_irregularity=(0.15, 0.5), wobble=(0.02, 0.07), shoulder_tilt=(0.0, 0.08),
+        stem_length=(0.02, 0.04), stem_radius=(0.008, 0.012), stem_taper=(0.4, 0.55), stem_tilt=(0.0, 0.3),
+        stem_bend=(0.2, 1.2), calyx_radius=(0.010, 0.016), sepals=(5, 7),
+        color="red", ripeness=(0.2, 1.2),
+        green_patches=(-0.4, 0.2), blemish=(-0.1, 0.15), roughness=(0.25, 0.4),
+        coat=(0.15, 0.4), coat_roughness=(0.1, 0.25),
+    ),
+}
+
     
 
 
@@ -131,26 +154,7 @@ TURNING_HSV = {
 }
 RIPENESS_RANGE = (0.2, 1.2)
 
-# Presets: (min, max) is sampled uniformly, {option: weight} is a weighted
-# choice, and a plain value is used as-is. green_patches and blemish ranges
-# start below 0 on purpose: anything <= 0 means "none", so a share of the
-# peppers come out clean.
-PEPPER_TYPES = {
-    "bell": dict(
-        height=(0.08, 0.11), width=(0.075, 0.10), lobes={3: 1, 4: 3},
-        lobe_depth=(0.08, 0.18), lobe_sharpness=(0.35, 0.6), lobe_variation=(0.08, 0.22),
-        lobe_twist=(-0.3, 0.3), squareness=(2.6, 3.6), taper=(0.05, 0.25),
-        top_dip=(0.08, 0.15), top_dip_width=(0.3, 0.42), bottom_dimple=(0.04, 0.1),
-        foot_depth=(0.04, 0.12), ovality=(0.0, 0.12), lean=(0.0, 0.12),
-        bumpiness=(0.005, 0.02),
-        lobe_spacing=(0.1, 0.6), lobe_irregularity=(0.15, 0.5), wobble=(0.02, 0.07), shoulder_tilt=(0.0, 0.08),
-        stem_length=(0.02, 0.04), stem_radius=(0.0035, 0.005), stem_tilt=(0.0, 0.3),
-        stem_bend=(0.2, 1.2), calyx_radius=(0.010, 0.016), sepals=(5, 7),
-        color="red", ripeness=(0.2, 1.2),
-        green_patches=(-0.4, 0.2), blemish=(-0.1, 0.15), roughness=(0.25, 0.4),
-        coat=(0.15, 0.4), coat_roughness=(0.1, 0.25),
-    ),
-}
+
 
 
 # --------------------------------------------------------------------------
@@ -198,16 +202,18 @@ class PepperGenerator:
     def create_random(self, name="Pepper", collection=None, **overrides):
         return self.create(self.sample(**overrides), name, collection)
 
-    def create(self, p: PepperParams, name="Pepper", collection=None):
-        """Build the fruit object with its stem as a child. Returns the fruit."""
+    def create(self, p: PepperParams, name="Pepper", collection=None, geometry=None):
+        """Build the fruit object with its stem as a child. Returns the fruit.
+        geometry: pepper_geometry(p), if made already."""
         collection = collection or bpy.context.scene.collection
+        body, stem = geometry or pepper_geometry(p)
 
-        fruit_mesh = build_body_mesh(p, f"{name}")
+        fruit_mesh = build_body_mesh(p, f"{name}", body)
         fruit_mesh.materials.append(build_skin_material(p, f"{name}_skin"))
         fruit = bpy.data.objects.new(name, fruit_mesh)
         collection.objects.link(fruit)
 
-        stem_mesh, tip = build_stem_mesh(p, f"{name}_stem")
+        stem_mesh, tip = build_stem_mesh(p, f"{name}_stem", geometry=stem)
         stem_mesh.materials.append(build_stem_material(p, f"{name}_stem"))
         stem = bpy.data.objects.new(f"{name}_stem", stem_mesh)
         collection.objects.link(stem)
@@ -333,7 +339,14 @@ class _Body:
         return 0.5 * H * z_norm - p.top_dip * H * math.exp(-(q / p.top_dip_width) ** 2)
 
 
-def build_body_mesh(p: PepperParams, name="Pepper"):
+def pepper_geometry(p: PepperParams):
+    """(body_geometry(p), stem_geometry(p)): the pepper as plain lists (no Blender
+    data yet), so a pose can be tested for collisions before it is built."""
+    return body_geometry(p), stem_geometry(p)
+
+
+def body_geometry(p: PepperParams):
+    """Body vertices, faces and attributes {name: values}."""
     body = _Body(p)
     M, N = max(p.segments, 8 * p.lobes), max(p.rings, 12)
 
@@ -363,19 +376,24 @@ def build_body_mesh(p: PepperParams, name="Pepper"):
         faces.append((rings[-1][k], bottom, rings[-1][k1]))
         for r0, r1 in zip(rings, rings[1:]):
             faces.append((r0[k], r1[k], r1[k1], r0[k1]))
+    return verts, faces, {"crease": crease, "height": height, "blossom": blossom}
 
+
+def build_body_mesh(p: PepperParams, name="Pepper", geometry=None):
+    verts, faces, attrs = geometry or body_geometry(p)
     me = bpy.data.meshes.new(name)
     me.from_pydata(verts, [], faces)
     me.update()
-    for attr_name, values in (("crease", crease), ("height", height), ("blossom", blossom)):
+    for attr_name, values in attrs.items():
         a = me.attributes.new(attr_name, 'FLOAT', 'POINT')
         a.data.foreach_set("value", values)
     me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
     return me
 
 
-def build_stem_mesh(p: PepperParams, name="Pepper_stem", rings=24, sides=14):
-    """Curved, ridged stem that flares into a star-shaped calyx."""
+def stem_geometry(p: PepperParams, rings=24, sides=14):
+    """Curved, ridged stem that flares into a star-shaped calyx:
+    vertices, faces and the stem tip (local coordinates)."""
     body = _Body(p)
     rng = random.Random(p.seed + 1)
     az = rng.uniform(0, 2 * math.pi)                 # direction the stem bends
@@ -401,7 +419,8 @@ def build_stem_mesh(p: PepperParams, name="Pepper_stem", rings=24, sides=14):
         ids = []
         for k in range(sides):
             th = 2 * math.pi * k / sides
-            r = p.stem_radius * (1.0 - 0.2 * u) * (1.0 + 0.06 * math.cos(5 * th))   # ridges
+            # thick at the fruit, thinning fastest near it, then slowly towards the plant
+            r = p.stem_radius * (1.0 - p.stem_taper * u ** 0.6) * (1.0 + 0.06 * math.cos(5 * th))   # ridges
             r += (p.calyx_radius - p.stem_radius) * flare * \
                  (1.0 + p.sepal_depth * math.cos(p.sepals * th + phase))
             v = c + (normal * math.cos(th) + binormal * math.sin(th)) * r
@@ -422,7 +441,12 @@ def build_stem_mesh(p: PepperParams, name="Pepper_stem", rings=24, sides=14):
             faces.append((r0[k], r0[k1], r1[k1], r1[k]))
     for k in range(sides):
         faces.append((cap, ring_ids[-1][k], ring_ids[-1][(k + 1) % sides]))
+    return verts, faces, tip
 
+
+def build_stem_mesh(p: PepperParams, name="Pepper_stem", rings=24, sides=14, geometry=None):
+    """Stem mesh from stem_geometry (or the geometry already made for it), and its tip."""
+    verts, faces, tip = geometry or stem_geometry(p, rings, sides)
     me = bpy.data.meshes.new(name)
     me.from_pydata(verts, [], faces)
     me.update()
@@ -721,10 +745,11 @@ def render_test(n=9, preset="bell", seed=None, filepath=None, resolution=1000):
 # --------------------------------------------------------------------------
 
 
-"""
-remove_collection("Peppers")
-coll = bpy.data.collections.new("Peppers")
-bpy.context.scene.collection.children.link(coll)
+if __name__ == "__main__":
+    remove_collection("Peppers")
+    coll = bpy.data.collections.new("Peppers")
+    bpy.context.scene.collection.children.link(coll)
 
-render_test(n = 12)
-"""
+    render_test(n = 12)
+
+

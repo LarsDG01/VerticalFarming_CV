@@ -1,0 +1,6 @@
+Improving render times:
+- Reducing nr of render sampler to 16 or 8 from 64 
+    -> 2.6x faster, but lower quality
+- Rendering as asnimation saves 3-2sec per img
+- Leaves sharing a set nr of textures
+- Intsansing plants instead of fully randomized

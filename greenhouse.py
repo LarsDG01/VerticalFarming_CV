@@ -134,6 +134,8 @@ class GrowRoom:
         self.door = None
         self.mats = {}
         self.spots = []             # spots[rack][tier] -> [Vector, ...]
+        self.blocks = []            # (min, max) world boxes of rack parts plants could reach:
+                                    # uprights and circulation fans
 
     def all_spots(self, tier=None):
         """Every plant hole, optionally only of one tier."""
@@ -199,10 +201,11 @@ class GrowRoomGenerator:
         room.door = build_door_leaf(p, mats, f"{name}_door", collection)
         room.objects.append(room.door)
         for r, (cx, cy, ly) in enumerate(rack_layout(p)):
-            rack, spots, lights = build_rack(p, mats, cx, cy, ly, f"{name}_rack_{r}", collection)
+            rack, spots, lights, blocks = build_rack(p, mats, cx, cy, ly, f"{name}_rack_{r}", collection)
             room.objects.append(rack)
             room.spots.append(spots)
             room.lights += lights
+            room.blocks += blocks
         # soft fill from the ceiling, and its bounce off the white floor and racks up to the ceiling
         size = (p.width * 0.8, p.length * 0.8)
         room.lights.append(_area_light(f"{name}_fill", (0.0, 0.0, p.height - 0.02), size,
@@ -412,7 +415,7 @@ def build_door_leaf(p: GrowRoomParams, m, name, collection):
 
 def build_rack(p: GrowRoomParams, m, cx, cy, ly, name, collection):
     """One shelving row centred at (cx, cy), depth along X and length ly
-    along Y. Returns (object, spots per tier, area lights)."""
+    along Y. Returns (object, spots per tier, area lights, upright and fan boxes)."""
     rng = random.Random(p.seed + int(1000 * cx))
     mesh = _Mesh()
     dx, u = p.rack_depth, p.upright
@@ -423,10 +426,12 @@ def build_rack(p: GrowRoomParams, m, cx, cy, ly, name, collection):
     xs = (x0 + u / 2, x1 - u / 2)
 
     # slotted uprights
+    uprights = []
     slot_w, slot_h, pitch = 0.008, 0.025, 0.05
     for x in xs:
         for y in ys:
             mesh.box((x - u / 2, y - u / 2, 0), (x + u / 2, y + u / 2, p.rack_height), m["frame"])
+            uprights.append((Vector((x - u, y - u, 0)), Vector((x + u, y + u, p.rack_height))))
             mesh.box((x - u, y - u, 0), (x + u, y + u, 0.006), m["frame"])           # foot plate
             z = 0.05
             while z + slot_h < p.rack_height - 0.03:
@@ -446,7 +451,7 @@ def build_rack(p: GrowRoomParams, m, cx, cy, ly, name, collection):
         for y in ys:            # cross beams
             mesh.box((x0, y - bw / 2, z - bh), (x1, y + bw / 2, z), m["frame"])
 
-    spots, lights = [], []
+    spots, lights, blocks = [], [], uprights
     color = LED_COLORS[p.led_color]
     for k, z in enumerate(levels[:-1]):
         # one connected slab over the whole rack, holes_along * holes_across per section
@@ -472,8 +477,9 @@ def build_rack(p: GrowRoomParams, m, cx, cy, ly, name, collection):
             mesh.cylinder((cx, y1 - 0.05, fz), 0.13, 0.06, m["fan"], axis="Y", sides=24)
             mesh.cylinder((cx, y1 - 0.05, fz), 0.04, 0.07, m["dark"], axis="Y", sides=16)
             mesh.box((cx - 0.15, y1 - 0.06, fz - 0.15), (cx + 0.15, y1 - 0.04, fz - 0.13), m["fan"])
+            blocks.append((Vector((cx - 0.15, y1 - 0.085, fz - 0.15)), Vector((cx + 0.15, y1 - 0.015, fz + 0.13))))
 
-    return mesh.build(name, collection), spots, lights
+    return mesh.build(name, collection), spots, lights, blocks
 
 
 # --------------------------------------------------------------------------

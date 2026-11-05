@@ -318,26 +318,27 @@ class Camera:
         self.set_active()
 
     def render_SVframes(self, out_dir="//stereo_renders/", start=None, end=None):
-        """Render every frame from both stereo cameras.
-        The scene can only have one active camera, so it is switched per frame.
-        Saves <out_dir>/left/0001.png and <out_dir>/right/0001.png, ..."""
+        """Render every frame from both stereo cameras, as one animation render per
+        camera (Blender keeps the scene loaded between frames, instead of setting it up
+        again for every still). The scene can only have one active camera, so each
+        camera gets its own pass. Saves <out_dir>/left/0001.png and <out_dir>/right/0001.png, ..."""
         scene = bpy.context.scene
-        start = scene.frame_start if start is None else start
-        end = scene.frame_end if end is None else end
         cams = {"left": self}
         if getattr(self, "stereo_cam", None) is not None:
             cams["right"] = self.stereo_cam
 
-        original = scene.render.filepath
+        original = scene.render.filepath, scene.frame_start, scene.frame_end
+        if start is not None:
+            scene.frame_start = start
+        if end is not None:
+            scene.frame_end = end
         try:
-            for frame in range(start, end + 1):
-                scene.frame_set(frame)
-                for side, cam in cams.items():
-                    cam.set_active()
-                    scene.render.filepath = os.path.join(out_dir, side, f"{frame:04d}")
-                    bpy.ops.render.render(write_still=True)
+            for side, cam in cams.items():
+                cam.set_active()
+                scene.render.filepath = os.path.join(out_dir, side, "####")   # -> 0001.png, ...
+                bpy.ops.render.render(animation=True)
         finally:
-            scene.render.filepath = original
+            scene.render.filepath, scene.frame_start, scene.frame_end = original
             self.set_active()
         return self
 
