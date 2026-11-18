@@ -39,28 +39,23 @@ from greenhouse import GrowRoomGenerator, rack_layout, rack_levels
 SEED = None                 # None = new random images every run
 OUT_DIR = os.path.join(script_dir, "renders", "dataset")
 NR_PLANTS = 3               # vertical farm and greenhouse; the grow room fills a whole section
-FILL_SHELVES = False        # grow room: every other section of all racks and stories gets linked
+FILL_SHELVES = False         # grow room: every other section of all racks and stories gets linked
                             # copies of the camera's section's plants, shuffled over the holes and
                             # turned (shared meshes, ~no extra memory)
 MAX_PLANT_HEIGHT = 0.8      # m, incl. leaves (fits under the LEDs of a grow room story)
-LEAF_RESOLUTION = 0.6       # leaf mesh rows and columns, factor (old setting: 1.0, ~4x the faces)
+LEAF_RESOLUTION = 0.5       # leaf mesh rows and columns, factor (old setting: 1.0, ~4x the faces)
 LEAF_MATERIALS = (8, 4)     # shared leaf materials: (age bins, variants per bin); None = one per leaf (slow)
-# shots per scene: a new random setup every 500 images (mid range only)
-SHOTS = {"close": 0, "mid": 500, "far": 0}
+# shots per scene, 2 scenes -> 20 images
+SHOTS = {"close": 3, "mid": 3, "far": 4}
 RESOLUTION = (1280, 720)
 RENDER_SAMPLES = 16         # EEVEE samples per image (64: ~1.6x slower, barely less noise)
 SHADOW_RAYS = 3             # EEVEE soft-shadow rays per sample: 1 (default) speckles shelves and leaves
 SHADOW_STEPS = 12           # steps per shadow ray (default 6)
 STEREO = False             # True also renders a right image per shot
-EXPORT_LABELS = True
-RENDER = True               # False: only build the scene in Blender (no images or labels)
+EXPORT_LABELS = False
+RENDER = False              # False: only build the scene in Blender (no images or labels)
 SCENE_IDS = [0]             # scenes to build, index into SCENES (each starts with a reset,
                             # so without rendering only the last one stays in Blender)
-RUN_FOREVER = True          # keep cycling through SCENE_IDS, each round a new random setup,
-                            # until stopped. Clean stop: create the file STOP_FILE, the run ends
-                            # after the current scene (Ctrl+C / killing Blender loses the labels
-                            # of the scene being rendered)
-STOP_FILE = os.path.join(OUT_DIR, "STOP")
 # label cutoffs: share of the object that must be visible, per class (0 fruit, 1 leaf),
 # and the smallest box side in pixels
 LABEL_FILTERS = dict(min_visibility={0: 0.25, 1: 0.5}, min_size=8)
@@ -91,6 +86,7 @@ def noiseMaterial(name, colorA, colorB, scale=20.0, roughness=0.8):
     ramp.color_ramp.elements[0].color = colorA
     ramp.color_ramp.elements[1].color = colorB
     links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+
     links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
     bsdf.inputs["Roughness"].default_value = roughness
     return mat
@@ -404,39 +400,8 @@ def keyShots(camera, plants, azRange, camBox=None):
 
 
 # 7.Main ---------------------------------------------------------#
-def newOutDir():
-    """Creates and returns a new, empty scene_<k> folder after the existing ones in
-    OUT_DIR. Existing folders are never reused, so earlier renders are never overwritten
-    (also not by a second Blender rendering at the same time)."""
-    os.makedirs(OUT_DIR, exist_ok=True)
-    used = [int(d[6:]) for d in os.listdir(OUT_DIR) if d.startswith("scene_") and d[6:].isdigit()]
-    k = max(used, default=-1) + 1
-    while True:
-        outDir = os.path.join(OUT_DIR, f"scene_{k}")
-        try:
-            os.makedirs(outDir)         # fails if it exists: another run took it first
-            return outDir
-        except FileExistsError:
-            k += 1
-
-def sceneQueue():
-    """Scene ids: SCENE_IDS once, or round after round with RUN_FOREVER. Stops early
-    when STOP_FILE exists (it is removed again)."""
-    while True:
-        for s in SCENE_IDS:
-            if os.path.exists(STOP_FILE):
-                os.remove(STOP_FILE)
-                print("Stop file found, stopping")
-                return
-            yield s
-        if not (RUN_FOREVER and RENDER):
-            return
-
 t0 = time.time()
-if os.path.exists(STOP_FILE):           # left over from an earlier run
-    os.remove(STOP_FILE)
-images = 0
-for s in sceneQueue():
+for k, s in enumerate(SCENE_IDS):     # k: output folder, so a scene can be listed twice
     buildScene = SCENES[s]
     full_reset()
     renderSettings()
@@ -467,7 +432,7 @@ for s in sceneQueue():
         print(f"Scene {s} built, camera shots keyed on frames 1-{len(kinds)} (not rendered)")
         continue
 
-    outDir = newOutDir()
+    outDir = os.path.join(OUT_DIR, f"scene_{k}")
     camera.render_SVframes(out_dir=outDir)
     if EXPORT_LABELS:
         parts = [o for p in plants for o in p.leaves + p.fruits] + copies
@@ -475,7 +440,8 @@ for s in sceneQueue():
                       fast=FAST_LABELS, method=LABEL_METHOD, box=BOX_MODE, **LABEL_FILTERS)
         if DRAW_BOXES:
             draw_yolo_folder(os.path.join(outDir, "left"))
-    images += len(kinds) * (2 if STEREO else 1)
-    print(f"Scene {s} rendered to {outDir} ({images} images this run, {time.time() - t0:.0f} s)")
+    for frame, kind in enumerate(kinds, start=1):
+        print(f"  {frame:04d}: {kind}")
+    print(f"Scene {s} rendered to {outDir}")
 
 print(f"Done in {time.time() - t0:.0f} s")

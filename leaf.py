@@ -150,7 +150,7 @@ SPECIES = {
         midrib_width=(0.04, 0.08), base_tint=(0.05, 0.3),
         underside_lighten=(0.25, 0.5), underside_desat=(0.2, 0.4), underside_roughness=(0.6, 0.8),
         yellowing=(-0.15, 0.2), necrosis=(-0.2, 0.2), spots=(-0.25, 0.25),
-        dust=(0.0, 0.15), gloss=(0.25, 0.55), gloss_roughness=(0.1, 0.25), sheen=(0.03, 0.15),
+        dust=(0.0, 0.15), gloss=(0.15, 0.35), gloss_roughness=(0.1, 0.25), sheen=(0.03, 0.15),
         roughness=(0.28, 0.45), translucency=(0.15, 0.32), rows=96, cols_per_side=24,
     ),
 }
@@ -840,25 +840,49 @@ def remove_collection(name):
 # Example: a grid of random bell pepper leaves
 # --------------------------------------------------------------------------
 
-if __name__ == "__main__":
-    import sys
-    import os
-    # Fixing script finding due to blender PY module issues
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    if script_dir not in sys.path:
-        sys.path.append(script_dir)
-    import scene_reset
-    scene_reset.full_reset()
-    remove_collection("Leaves")
-    coll = bpy.data.collections.new("Leaves")
-    bpy.context.scene.collection.children.link(coll)
+import sys
+import os
+# Fixing script finding due to blender PY module issues
+script_dir = os.path.dirname(os.path.abspath(__file__))
+if script_dir not in sys.path:
+    sys.path.append(script_dir)
+import scene_reset
+scene_reset.full_reset()
+remove_collection("Leaves")
+coll = bpy.data.collections.new("Leaves")
+bpy.context.scene.collection.children.link(coll)
 
-    gen = LeafGenerator("pepper")
-    index = 1
-    for row in range(3):
-        for i in range(6):
-            leaf = gen.create_random(f"pepper_{row}_{i}", coll)
-            leaf.location = (i * 0.16 - 0.4, row * 0.25, 0.0)
-            leaf.pass_index = index        # unique id -> instance masks (Object Index pass)
-            index += 1
-    print("pepper seed", gen.seed)
+gen = LeafGenerator("pepper")
+index = 1
+for row in range(3):
+    for i in range(6):
+        leaf = gen.create_random(f"pepper_{row}_{i}", coll)
+        leaf.location = (i * 0.16 - 0.4, row * 0.25, 0.0)
+        leaf.pass_index = index        # unique id -> instance masks (Object Index pass)
+        index += 1
+print("pepper seed", gen.seed)
+
+# top-down camera: straight above the grid, looking down -Z, framing every leaf
+bpy.context.view_layer.update()
+corners = [leaf.matrix_world @ Vector(c) for leaf in coll.objects for c in leaf.bound_box]
+lo = Vector([min(c[k] for c in corners) for k in range(3)])
+hi = Vector([max(c[k] for c in corners) for k in range(3)])
+center = (lo + hi) / 2
+cam_data = bpy.data.cameras.new("TopCamera")
+cam_data.type = 'ORTHO'                         # true top view, no perspective skew
+cam_data.ortho_scale = max(hi.x - lo.x, hi.y - lo.y) * 1.1
+cam_data.clip_start, cam_data.clip_end = 0.01, 10.0
+cam = bpy.data.objects.new("TopCamera", cam_data)
+cam.location = (center.x, center.y, hi.z + 1.0)
+cam.rotation_euler = (0.0, 0.0, 0.0)            # identity rotation = looking straight down
+bpy.context.scene.collection.objects.link(cam)
+bpy.context.scene.camera = cam
+
+# light: a sun from above, tilted a little so veins and bumps cast soft shading
+sun_data = bpy.data.lights.new("TopSun", type='SUN')
+sun_data.energy = 4.0
+sun_data.angle = math.radians(5)                # slightly soft shadows
+sun = bpy.data.objects.new("TopSun", sun_data)
+sun.location = (center.x, center.y, hi.z + 1.5)
+sun.rotation_euler = (math.radians(20), math.radians(10), 0.0)
+bpy.context.scene.collection.objects.link(sun)
