@@ -48,7 +48,7 @@ LEAF_MATERIALS = (8, 4)     # shared leaf materials: (age bins, variants per bin
 # shots per scene, 2 scenes -> 20 images
 SHOTS = {"close": 3, "mid": 3, "far": 4}
 RESOLUTION = (1280, 720)
-RENDER_SAMPLES = 16         # EEVEE samples per image (64: ~1.6x slower, barely less noise)
+RENDER_SAMPLES = 64         # EEVEE samples per image (64: ~1.6x slower, barely less noise)
 SHADOW_RAYS = 3             # EEVEE soft-shadow rays per sample: 1 (default) speckles shelves and leaves
 SHADOW_STEPS = 12           # steps per shadow ray (default 6)
 STEREO = False             # True also renders a right image per shot
